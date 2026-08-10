@@ -28,6 +28,18 @@ const SAMPLE_CATALOG = {
         limit: { context: 1048576 },
         tool_call: true,
         reasoning: true,
+        reasoning_options: [
+          { type: "effort", values: ["none", "low", "medium", "high"] },
+          { type: "toggle" },
+        ],
+        modalities: { input: ["text"] },
+      },
+      "kimi-k3-always": {
+        id: "kimi-k3-always",
+        limit: { context: 1048576 },
+        tool_call: true,
+        reasoning: true,
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
         modalities: { input: ["text"] },
       },
       "some-embedding": {
@@ -82,7 +94,14 @@ describe("catalog", () => {
     const kimi = stripped.find((p) => p.id === "kimi");
     assert.deepEqual(Object.keys(kimi).sort(), ["api", "id", "models", "name", "type"]);
     const m = kimi.models["kimi-k3"];
-    assert.deepEqual(Object.keys(m).sort(), ["id", "limit", "modalities", "reasoning", "tool_call"]);
+    assert.deepEqual(Object.keys(m).sort(), [
+      "id",
+      "limit",
+      "modalities",
+      "reasoning",
+      "reasoning_options",
+      "tool_call",
+    ]);
   });
 
   it("normalizes usable chat models with capabilities", () => {
@@ -96,6 +115,16 @@ describe("catalog", () => {
     const k3 = models.find((m) => m.id === "kimi-k3");
     assert.equal(k3.context, 1048576);
     assert.deepEqual(k3.capabilities, ["thinking", "tool_use"]);
+    // reasoning_options -> efforts: "none" is the disable tier, never a level.
+    assert.deepEqual(k3.supportEfforts, ["low", "medium", "high"]);
+    assert.equal(k3.offEffort, "none");
+    assert.equal(k3.alwaysThinking, undefined, "toggle present => not always-on");
+
+    // effort list without a disable tier and no toggle => always-on model.
+    const k3a = models.find((m) => m.id === "kimi-k3-always");
+    assert.deepEqual(k3a.supportEfforts, ["low", "high"]);
+    assert.equal(k3a.offEffort, undefined);
+    assert.equal(k3a.alwaysThinking, true);
   });
 
   it("resolves wire type explicitly or guesses openai", () => {
@@ -139,6 +168,11 @@ describe("catalog", () => {
       "thinking",
       "tool_use",
     ]);
+    // Effort metadata from the snapshot's reasoning_options is persisted so
+    // kimi-code exposes thinking tiers instead of a bare on/off toggle.
+    const k3 = doc.models["moonshotai/kimi-k3"];
+    assert.ok(k3.support_efforts.includes("high"), "effort tiers written");
+    assert.equal(k3.default_effort, "high", "kimi-code default effort persisted");
   });
 
   it("rejects import of an unknown provider", () => {

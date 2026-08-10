@@ -16,9 +16,8 @@ const { loadConfig, saveConfig, ConfigError } = require("./config-store");
  * import behaves identically on any source.
  */
 
-/** models.dev via the gh-proxy.org mirror (GitHub raw content, full snapshot). */
-const DEFAULT_CATALOG_URL =
-  "https://gh-proxy.org/https://github.com/JochenYang/models.dev/blob/main/api.json";
+/** models.dev official API (full snapshot with reasoning_options). */
+const DEFAULT_CATALOG_URL = "https://models.dev/api.json";
 const BUILTIN_PATH = path.join(__dirname, "data", "builtin-catalog.json");
 /** Persisted full snapshot written after each successful remote fetch. */
 const DEFAULT_CACHE_FILE = path.join(
@@ -35,6 +34,7 @@ const KEEP_MODEL = [
   "limit",
   "tool_call",
   "reasoning",
+  "reasoning_options",
   "interleaved",
   "modalities",
   "dynamically_loaded_tools",
@@ -380,6 +380,15 @@ function importCatalogProvider(home, { providerId, apiKey, baseUrl, defaultModel
     if (m.reasoningKey) modelEntry.reasoning_key = m.reasoningKey;
     if (m.supportEfforts) modelEntry.support_efforts = [...m.supportEfforts];
     if (m.offEffort) modelEntry.off_effort = m.offEffort;
+    // kimi-code defaults the effort to "high" when the model supports it
+    // (modelAuth.ts); persist it so the config is explicit and self-contained.
+    if (
+      m.supportEfforts &&
+      m.supportEfforts.includes("high") &&
+      modelEntry.default_effort === undefined
+    ) {
+      modelEntry.default_effort = "high";
+    }
     if (m.capabilities) {
       modelEntry.capabilities =
         m.alwaysThinking === true
