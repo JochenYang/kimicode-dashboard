@@ -16,8 +16,13 @@ const { loadConfig, saveConfig, ConfigError } = require("./config-store");
  * import behaves identically on any source.
  */
 
-/** models.dev official API (full snapshot with reasoning_options). */
-const DEFAULT_CATALOG_URL = "https://models.dev/api.json";
+/**
+ * models.dev official data via the gh-proxy.org mirror of the JochenYang fork
+ * (GitHub raw content, full snapshot, reasoning_options kept). The fork tracks
+ * models.dev closely; the bundled snapshot is the offline fallback.
+ */
+const DEFAULT_CATALOG_URL =
+  "https://gh-proxy.org/https://github.com/JochenYang/models.dev/blob/main/api.json";
 const BUILTIN_PATH = path.join(__dirname, "data", "builtin-catalog.json");
 /** Persisted full snapshot written after each successful remote fetch. */
 const DEFAULT_CACHE_FILE = path.join(
@@ -99,7 +104,7 @@ function loadBuiltin() {
   return { source: "builtin", fetchedAt: null, providers: stripCatalog(raw) };
 }
 
-function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.3" } = {}) {
+function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.4" } = {}) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { headers: { "user-agent": userAgent } }, (res) => {
       if (res.statusCode !== 200) {

@@ -2182,7 +2182,8 @@ fn set_secondary_model_impl(
 // Provider catalog (models.dev with builtin snapshot fallback)
 // ---------------------------------------------------------------------------
 
-const CATALOG_URL: &str = "https://models.dev/api.json";
+const CATALOG_URL: &str =
+    "https://gh-proxy.org/https://github.com/JochenYang/models.dev/blob/main/api.json";
 const BUILTIN_CATALOG: &str = include_str!("../../../src/data/builtin-catalog.json");
 const CATALOG_TTL_MS: u64 = 60_000;
 
