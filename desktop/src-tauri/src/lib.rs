@@ -2237,11 +2237,15 @@ fn default_catalog_cache_path() -> Option<PathBuf> {
 
 /// `{ fetched_at: u64, providers: [...] }` from disk; None when missing,
 /// corrupt, or wrong shape. Cache failures must never break the catalog path.
+/// Accepts the Node-written `fetchedAt` spelling for cross-shell cache sharing.
 fn read_catalog_cache(path: &Path) -> Option<(u64, serde_json::Value)> {
     let text = fs::read_to_string(path).ok()?;
     let data: serde_json::Value = serde_json::from_str(&text).ok()?;
     let obj = data.as_object()?;
-    let fetched_at = obj.get("fetched_at").and_then(|v| v.as_u64())?;
+    let fetched_at = obj
+        .get("fetched_at")
+        .or_else(|| obj.get("fetchedAt"))
+        .and_then(|v| v.as_u64())?;
     let providers = obj.get("providers")?.clone();
     if !providers.is_array() {
         return None;
@@ -2323,6 +2327,7 @@ fn strip_catalog(raw: &serde_json::Value) -> serde_json::Value {
                         "limit",
                         "tool_call",
                         "reasoning",
+                        "reasoning_options",
                         "interleaved",
                         "modalities",
                         "dynamically_loaded_tools",
@@ -3250,6 +3255,61 @@ mod tests {
                 .unwrap_or(false),
             "chat models default to tool_use"
         );
+    }
+
+    #[test]
+    fn strip_catalog_keeps_reasoning_options() {
+        let raw = serde_json::json!({
+            "demo": {
+                "id": "demo",
+                "name": "Demo",
+                "api": "https://demo.example/v1",
+                "models": {
+                    "m1": {
+                        "id": "m1",
+                        "limit": { "context": 131072 },
+                        "tool_call": true,
+                        "reasoning": true,
+                        "reasoning_options": [
+                            { "type": "effort", "values": ["none", "low", "high"] }
+                        ],
+                        "modalities": { "input": ["text"] }
+                    }
+                }
+            }
+        });
+        let data = strip_catalog(&raw);
+        let m = &data["providers"][0]["models"]["m1"];
+        assert!(
+            m.get("reasoning_options").is_some(),
+            "strip must keep reasoning_options so effort tiers survive"
+        );
+        let (efforts, off, toggle, always) = catalog_thinking_options(m.get("reasoning_options"));
+        assert_eq!(
+            efforts.as_deref().map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            Some(vec!["low", "high"])
+        );
+        assert_eq!(off.as_deref(), Some("none"), "none is the disable tier");
+        assert!(!toggle);
+        assert_eq!(always, None, "off tier exists so not always-on");
+    }
+
+    #[test]
+    fn read_catalog_cache_accepts_node_fetchedat_spelling() {
+        let cache_file =
+            std::env::temp_dir().join(format!("kcd_catcache_node_{}.json", std::process::id()));
+        let _ = fs::remove_file(&cache_file);
+        // Node writes camelCase; the Tauri reader must accept it too.
+        fs::write(
+            &cache_file,
+            serde_json::json!({ "fetchedAt": 1_700_000_000_000u64, "providers": [] })
+                .to_string(),
+        )
+        .unwrap();
+        let (fetched_at, providers) = read_catalog_cache(&cache_file).unwrap();
+        assert_eq!(fetched_at, 1_700_000_000_000);
+        assert!(providers.is_array());
+        let _ = fs::remove_file(&cache_file);
     }
 
     #[test]

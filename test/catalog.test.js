@@ -226,4 +226,16 @@ describe("catalog", () => {
     fs.writeFileSync(cacheFile, JSON.stringify({ fetchedAt: "nope" }), "utf8");
     assert.equal(readDiskCache(cacheFile), null);
   });
+
+  it("reads Tauri-written caches with snake_case fetched_at", () => {
+    const cacheFile = path.join(tmp, "tauri-cache.json");
+    fs.writeFileSync(
+      cacheFile,
+      JSON.stringify({ fetched_at: 1700000000000, providers: [] }),
+      "utf8"
+    );
+    const disk = readDiskCache(cacheFile);
+    assert.equal(disk.fetchedAt, 1700000000000);
+    assert.deepEqual(disk.providers, []);
+  });
 });

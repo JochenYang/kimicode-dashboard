@@ -99,7 +99,7 @@ function loadBuiltin() {
   return { source: "builtin", fetchedAt: null, providers: stripCatalog(raw) };
 }
 
-function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.2" } = {}) {
+function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.3" } = {}) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { headers: { "user-agent": userAgent } }, (res) => {
       if (res.statusCode !== 200) {
@@ -125,7 +125,8 @@ function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1
 /**
  * Persisted snapshot of the last successful remote fetch:
  * `{ fetchedAt: number, providers: stripped[] }`. Read/write failures are
- * silent — a broken cache must never break the catalog path.
+ * silent — a broken cache must never break the catalog path. Accepts the
+ * Tauri-written `fetched_at` spelling for cross-shell cache sharing.
  */
 function readDiskCache(cacheFile) {
   if (!cacheFile) return null;
@@ -137,15 +138,17 @@ function readDiskCache(cacheFile) {
   }
   try {
     const data = JSON.parse(raw);
-    if (
-      !data ||
-      typeof data !== "object" ||
-      typeof data.fetchedAt !== "number" ||
-      !Array.isArray(data.providers)
-    ) {
+    if (!data || typeof data !== "object" || !Array.isArray(data.providers)) {
       return null;
     }
-    return data;
+    const fetchedAt =
+      typeof data.fetchedAt === "number"
+        ? data.fetchedAt
+        : typeof data.fetched_at === "number"
+          ? data.fetched_at
+          : null;
+    if (fetchedAt === null) return null;
+    return { fetchedAt, providers: data.providers };
   } catch {
     return null;
   }
