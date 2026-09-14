@@ -127,6 +127,14 @@ Ranges: `today | 7d | 30d | all`.
   `GET /api/config/providers/<id>/remote-models` (live model list from the
   provider's own API, catalog-enriched), `POST /api/config/providers/<id>/models/bulk`
   (atomic batch save used by the fetch-models dialog).
+  Remote-model enrichment resolves catalog metadata in three passes — exact id,
+  variant-stripped (`:free`/`-latest`), then version-stripped (`deepseek-flash`
+  → `deepseek-v4-flash`) — and falls back to the provider's own response
+  (`context_length`, `architecture`, `supported_parameters`…) plus a
+  name-based reasoning inference. Approximate hits carry `approx: true`,
+  inferred entries `inferred: true`, so the UI can label them.
+- Provider ids follow kimi-code's permissive rule: any characters except
+  `/`, `\` and control characters (spaces, dots and CJK are legal).
 - Catalog: `GET /api/catalog?refresh=`, `POST /api/catalog/import`.
 
 Error convention: `{ error: "<code>", message }` where `not_found` → 404,
@@ -176,7 +184,7 @@ mapping in `mapSessionError`/`mapConfigError` up to date when adding errors.
 ## Testing
 
 - Node: `node --test test/*.test.js` using `node:test` + `node:assert/strict`
-  (56 tests, all passing). Tests use `fs.mkdtempSync(os.tmpdir()...)`
+  (62 tests, all passing). Tests use `fs.mkdtempSync(os.tmpdir()...)`
   fixtures with `before`/`after` cleanup. Name tests by behavior
   (Arrange–Act–Assert). Privacy assertions are first-class: tests assert that
   secret strings never appear in outputs (e.g. `blob.includes("SECRET") ===

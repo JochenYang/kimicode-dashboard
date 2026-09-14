@@ -131,9 +131,15 @@ describe("config-store", () => {
     );
   });
 
-  it("rejects provider ids with dots or reserved alias prefix", () => {
+  it("accepts spaces and dots in provider ids but rejects slashes", () => {
     writeToml(BASE_TOML);
-    assert.throws(() => saveProvider(tmp, { id: "a.b", type: "openai" }), (e) => e.code === "invalid_id");
+    // kimi-code allows any id: dots ("wafer.ai") and spaces ("Little Jochen").
+    saveProvider(tmp, { id: "a.b", type: "openai" });
+    saveProvider(tmp, { id: "Little Jochen", type: "openai" });
+    const doc = loadConfig(tmp);
+    assert.ok(doc.providers["a.b"], "dotted provider id stored");
+    assert.ok(doc.providers["Little Jochen"], "spaced provider id stored");
+    assert.throws(() => saveProvider(tmp, { id: "a/b", type: "openai" }), (e) => e.code === "invalid_id");
     assert.throws(
       () => saveModel(tmp, { alias: "__reserved", providerId: "kimi", model: "x" }),
       (e) => e.code === "invalid_alias"

@@ -149,7 +149,7 @@ export const messages = {
     addProvider: "添加 Provider",
     editProvider: "编辑 Provider",
     providerId: "标识 (ID)",
-    providerIdHint: "仅限字母、数字、- 与 _",
+    providerIdHint: "仅限字母、数字、. - 与 _",
     providerType: "协议",
     providerTypeHint: "与 kimi-code 相同的六种协议",
     apiKey: "API Key",
@@ -245,6 +245,8 @@ export const messages = {
     contextFallback: "目录中无上下文信息，将使用 {n}",
     searchModels: "搜索模型…",
     noSearchResults: "没有匹配的模型",
+    inferredEfforts: "推断",
+    approxMatch: "近似匹配",
   },
   en: {
     appTitle: "Kimi Code Usage Dashboard",
@@ -398,7 +400,7 @@ export const messages = {
     addProvider: "Add provider",
     editProvider: "Edit provider",
     providerId: "ID",
-    providerIdHint: "letters, digits, - and _ only",
+    providerIdHint: "letters, digits, . - and _ only",
     providerType: "Protocol",
     providerTypeHint: "the same six protocols kimi-code supports",
     apiKey: "API key",
@@ -497,6 +499,8 @@ export const messages = {
     contextFallback: "No catalog context; will use {n}",
     searchModels: "Search models…",
     noSearchResults: "No matching models",
+    inferredEfforts: "inferred",
+    approxMatch: "approx",
   },
 };
 

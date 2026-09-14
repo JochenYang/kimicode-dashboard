@@ -99,10 +99,13 @@ function saveConfig(home, data) {
 function normalizeId(raw, label) {
   const id = String(raw || "").trim();
   if (!id) throw new ConfigError("invalid_id", `${label} must not be empty`);
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) {
+  // kimi-code imposes no charset limit on provider ids (spaces, dots, CJK are
+  // all legal — e.g. "Little Jochen", "wafer.ai"). Only reject what would
+  // break TOML keys, URL paths or the `<provider>/<model>` alias shape.
+  if (/[\u0000-\u001f\u007f/\\]/.test(id)) {
     throw new ConfigError(
       "invalid_id",
-      `${label} may only contain letters, digits, '-' and '_'`
+      `${label} must not contain slashes or control characters`
     );
   }
   return id;

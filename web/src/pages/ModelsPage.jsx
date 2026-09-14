@@ -886,6 +886,7 @@ function RemoteModelsDialog({ t, home, open, provider, onClose, onImported }) {
         maxOutputSize: m.maxOutputSize,
         capabilities: m.capabilities,
         supportEfforts: m.supportEfforts,
+        defaultEffort: m.defaultEffort,
         offEffort: m.offEffort,
         reasoningKey: m.reasoningKey,
       }));
@@ -963,47 +964,67 @@ function RemoteModelsDialog({ t, home, open, provider, onClose, onImported }) {
                       <label
                         key={m.id}
                         className={cn(
-                          "flex cursor-pointer items-center gap-3 px-3 py-2",
+                          "flex cursor-pointer items-start gap-3 px-3 py-2.5",
                           m.configured && "cursor-default opacity-55"
                         )}
                       >
                         <input
                           type="checkbox"
-                          className="h-4 w-4 shrink-0 accent-[var(--primary)]"
+                          className="mt-1 h-4 w-4 shrink-0 accent-[var(--primary)]"
                           checked={m.configured || isChecked}
                           disabled={m.configured || busy}
                           onChange={() => toggle(m.id)}
                           aria-label={m.id}
                         />
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate font-mono text-sm text-foreground/90">
-                            {m.id}
+                          {/* Row 1: the model id owns the width; status badges sit after it. */}
+                          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span className="truncate font-mono text-sm text-foreground/90">
+                              {m.id}
+                            </span>
+                            {m.configured ? (
+                              <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                                {t("alreadyConfigured")}
+                              </Badge>
+                            ) : null}
+                            {m.approx ? (
+                              <Badge
+                                variant="secondary"
+                                className="px-1.5 py-0 text-[10px] text-sky-200"
+                                title={t("approxMatch")}
+                              >
+                                {t("approxMatch")}
+                              </Badge>
+                            ) : null}
+                            {m.inferred ? (
+                              <Badge
+                                variant="secondary"
+                                className="px-1.5 py-0 text-[10px] text-amber-200"
+                                title={t("inferredEfforts")}
+                              >
+                                {t("inferredEfforts")}
+                              </Badge>
+                            ) : null}
                           </span>
-                          <span className="mt-0.5 block text-[11px] text-muted-foreground">
-                            {m.context
-                              ? `${m.context.toLocaleString()} ctx`
-                              : fill(t("contextFallback"), {
-                                  n: FALLBACK_CONTEXT.toLocaleString(),
-                                })}
-                            {m.displayName && m.displayName !== m.id ? ` · ${m.displayName}` : ""}
+                          {/* Row 2: metadata as quiet prose instead of a badge wall. */}
+                          <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
+                            <span>
+                              {m.context
+                                ? `${m.context.toLocaleString()} ctx`
+                                : fill(t("contextFallback"), {
+                                    n: FALLBACK_CONTEXT.toLocaleString(),
+                                  })}
+                            </span>
+                            {m.displayName && m.displayName !== m.id ? (
+                              <span className="truncate">· {m.displayName}</span>
+                            ) : null}
+                            {m.capabilities?.length ? (
+                              <span>· {(m.capabilities || []).slice(0, 4).map((c) => fmtCapBadge(t, c)).join(" · ")}</span>
+                            ) : null}
+                            {m.supportEfforts?.length ? (
+                              <span className="font-mono">· {m.supportEfforts.join("/")}</span>
+                            ) : null}
                           </span>
-                        </span>
-                        <span className="flex shrink-0 flex-wrap items-center gap-1">
-                          {(m.capabilities || []).slice(0, 4).map((c) => (
-                            <Badge key={c} variant="secondary" className="px-1.5 py-0 text-[10px]">
-                              {fmtCapBadge(t, c)}
-                            </Badge>
-                          ))}
-                          {m.supportEfforts?.length ? (
-                            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
-                              {m.supportEfforts.join("/")}
-                            </Badge>
-                          ) : null}
-                          {m.configured ? (
-                            <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                              {t("alreadyConfigured")}
-                            </Badge>
-                          ) : null}
                         </span>
                       </label>
                     );

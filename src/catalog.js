@@ -113,7 +113,7 @@ function loadBuiltin() {
   return { source: "builtin", fetchedAt: null, providers: stripCatalog(raw) };
 }
 
-function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.5", headers } = {}) {
+function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.6", headers } = {}) {
   return new Promise((resolve, reject) => {
     const client = url.startsWith("http://") ? http : https;
     const req = client.get(
@@ -438,23 +438,149 @@ function importCatalogProvider(home, { providerId, apiKey, baseUrl, defaultModel
 
 let modelIndexCache = { providers: null, map: null };
 
-/** Model-id → normalized catalog metadata across all providers (for enrichment). */
+/** Normalize a model id for fuzzy catalog lookup (variant suffixes stripped). */
+function normalizeModelLookupId(id) {
+  return String(id)
+    .toLowerCase()
+    .replace(/:(free|nitro|extended|beta|preview)$/i, "")
+    .replace(/-(latest|preview)$/i, "");
+}
+
+/**
+ * Second fuzzy layer: drop an inline version token so `deepseek-flash` finds
+ * `deepseek-v4-flash` (and `DeepSeek-V4.1-Flash` finds either).
+ */
+function stripVersionToken(id) {
+  return String(id).replace(/(?:^|-)v\d+(?:\.\d+)?(?=-|$)/g, "");
+}
+
+/**
+ * Extract metadata from the provider's own /models response. OpenRouter-style
+ * gateways answer with far more than ids (context_length, architecture,
+ * supported_parameters, top_provider) — use it so fetched entries are
+ * config-ready even when the catalog has no entry for the id.
+ */
+function extractRemoteModelMeta(item) {
+  if (!item || typeof item !== "object") return {};
+  const num = (v) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : undefined;
+  const strings = (v) =>
+    Array.isArray(v) ? v.filter((s) => typeof s === "string" && s !== "") : undefined;
+
+  const arch = item.architecture && typeof item.architecture === "object" ? item.architecture : {};
+  const top = item.top_provider && typeof item.top_provider === "object" ? item.top_provider : {};
+  const context =
+    num(item.context_length) ?? num(item.context_window) ?? num(item.max_context_length) ?? num(item.context);
+  const maxOutput =
+    num(item.max_output_tokens) ??
+    num(item.max_completion_tokens) ??
+    num(top.max_completion_tokens);
+  const inputs =
+    strings(arch.input_modalities) ??
+    strings(item.input_modalities) ??
+    (item.modalities && typeof item.modalities === "object" ? strings(item.modalities.input) : undefined);
+  const params = (strings(item.supported_parameters) || []).map((s) => s.toLowerCase());
+
+  const caps = [];
+  if (inputs) {
+    if (inputs.includes("image")) caps.push("image_in");
+    if (inputs.includes("video")) caps.push("video_in");
+    if (inputs.includes("audio")) caps.push("audio_in");
+  }
+  if (item.reasoning === true || params.some((p) => p.startsWith("reasoning") || p === "include_reasoning")) {
+    caps.push("thinking");
+  }
+  // `supported_parameters` is authoritative when present and non-empty;
+  // otherwise assume tool_use like the catalog does for chat models.
+  if (item.tool_call !== false && (params.length === 0 || params.includes("tools"))) {
+    caps.push("tool_use");
+  }
+
+  const name =
+    typeof item.name === "string" && item.name !== ""
+      ? item.name
+      : typeof item.display_name === "string" && item.display_name !== ""
+        ? item.display_name
+        : undefined;
+
+  return {
+    displayName: name,
+    context,
+    maxOutputSize: maxOutput,
+    capabilities: caps.length > 0 ? caps : undefined,
+  };
+}
+
+/**
+ * Conservative fallback when the catalog has no entry: reasoning-looking ids
+ * get the same tier set kimi-code assumes for budget thinking
+ * (low/medium/high), so the fetched model is config-ready. Flagged `inferred`
+ * so the UI can mark it as a guess.
+ */
+const REASONING_ID_PATTERNS = [
+  /(?:^|[-_.:/])thinking(?:$|[-_.:/])/i,
+  /(?:^|[-_.:/])reasoning(?:$|[-_.:/])/i,
+  /(?:^|[-_.:/])r1(?:$|[-_.:/])/i,
+  /deepseek-r\d/i,
+  /(?:^|[-_.:/])o[134](?:$|[-_.:/])/i,
+  /qwen.*think/i,
+  /(?:^|[-_.:/])reasoner(?:$|[-_.:/])/i,
+];
+
+function inferEffortsFromId(id) {
+  const s = String(id);
+  if (!REASONING_ID_PATTERNS.some((re) => re.test(s))) return null;
+  return {
+    capabilities: ["thinking", "tool_use"],
+    supportEfforts: ["low", "medium", "high"],
+    inferred: true,
+  };
+}
+
+/**
+ * Model-id → normalized catalog metadata across all providers (for
+ * enrichment). `exact` is the raw-id map; `fuzzy` maps the variant-stripped,
+ * lowercased id so `:free` / `-latest` suffixes still find their base model.
+ */
 function catalogModelIndex() {
   const data = cache.data || loadBuiltin();
   const providers = Array.isArray(data.providers) ? data.providers : [];
-  if (modelIndexCache.providers === providers && modelIndexCache.map) {
-    return modelIndexCache.map;
+  if (modelIndexCache.providers === providers && modelIndexCache.index) {
+    return modelIndexCache.index;
   }
-  const map = new Map();
+  const exact = new Map();
+  const fuzzy = new Map();
+  const byVersion = new Map();
   for (const p of providers) {
     if (!p || !p.models || typeof p.models !== "object") continue;
     for (const m of Object.values(p.models)) {
       const norm = normalizeCatalogModel(m);
-      if (norm && !map.has(norm.id)) map.set(norm.id, norm);
+      if (!norm) continue;
+      if (!exact.has(norm.id)) exact.set(norm.id, norm);
+      const key = normalizeModelLookupId(norm.id);
+      if (!fuzzy.has(key)) fuzzy.set(key, norm);
+      const versionless = stripVersionToken(key);
+      if (!byVersion.has(versionless)) byVersion.set(versionless, norm);
     }
   }
-  modelIndexCache = { providers, map };
-  return map;
+  const index = { exact, fuzzy, byVersion };
+  modelIndexCache = { providers, index };
+  return index;
+}
+
+/**
+ * Resolve catalog metadata for a model id: exact → variant-stripped →
+ * version-stripped. `fuzzy` marks the latter two so the UI stays honest.
+ */
+function lookupCatalogMeta(index, id) {
+  const hit = index.exact.get(id);
+  if (hit) return { meta: hit, fuzzy: false };
+  const key = normalizeModelLookupId(id);
+  const variant = index.fuzzy.get(key);
+  if (variant) return { meta: variant, fuzzy: true };
+  const loose = index.byVersion.get(stripVersionToken(key));
+  if (loose) return { meta: loose, fuzzy: true };
+  return { meta: undefined, fuzzy: false };
 }
 
 /**
@@ -516,19 +642,39 @@ async function fetchProviderRemoteModels(home, rawProviderId, { timeoutMs = 1500
     const id = item && typeof item.id === "string" ? item.id.trim() : "";
     if (id === "" || seen.has(id)) continue;
     seen.add(id);
-    const meta = index.get(id);
+    const { meta, fuzzy } = lookupCatalogMeta(index, id);
+    const remote = extractRemoteModelMeta(item);
+    const inferred = meta ? null : inferEffortsFromId(id);
+    const efforts = meta ? meta.supportEfforts : inferred?.supportEfforts;
+    // Catalog wins where it has data (checked community values); the provider's
+    // own response fills gaps (real context_length, declared modalities); the
+    // name-inference adds a "thinking" claim when nothing else knew the model.
+    const capabilities = (() => {
+      const merged = [
+        ...(meta?.capabilities || []),
+        ...(remote.capabilities || []),
+        ...(inferred?.capabilities || []),
+      ];
+      const unique = [...new Set(merged)];
+      return unique.length > 0 ? unique : undefined;
+    })();
     models.push({
       id,
       alias: `${providerId}/${id}`,
       configured: configured.has(`${providerId}/${id}`),
-      displayName: meta ? meta.name : undefined,
-      context: meta ? meta.context : undefined,
+      displayName: (meta && meta.name) || remote.displayName,
+      context: (meta && meta.context) || remote.context,
       maxInputSize: meta ? meta.maxInputSize : undefined,
-      maxOutputSize: meta ? meta.maxOutputSize : undefined,
-      capabilities: meta ? meta.capabilities : undefined,
+      maxOutputSize: (meta && meta.maxOutputSize) || remote.maxOutputSize,
+      capabilities,
       reasoningKey: meta ? meta.reasoningKey : undefined,
-      supportEfforts: meta ? meta.supportEfforts : undefined,
+      supportEfforts: efforts,
       offEffort: meta ? meta.offEffort : undefined,
+      // Same rule kimi-code applies at resolve time: default to "high" when
+      // the tier set supports it, so the saved config is self-contained.
+      defaultEffort: efforts && efforts.includes("high") ? "high" : undefined,
+      inferred: inferred ? true : undefined,
+      approx: fuzzy ? true : undefined,
     });
   }
   models.sort((a, b) => a.id.localeCompare(b.id));
@@ -537,8 +683,13 @@ async function fetchProviderRemoteModels(home, rawProviderId, { timeoutMs = 1500
 
 function normalizeProviderKey(id) {
   const cleaned = String(id).trim();
-  if (!/^[A-Za-z0-9_-]+$/.test(cleaned)) {
-    throw new ConfigError("invalid_id", "Provider id may only contain letters, digits, '-' and '_'");
+  if (!cleaned) {
+    throw new ConfigError("invalid_id", "Provider id must not be empty");
+  }
+  // Keep in sync with config-store's normalizeId: kimi-code allows any id
+  // (spaces, dots, CJK); only slashes and control characters are rejected.
+  if (/[\u0000-\u001f\u007f/\\]/.test(cleaned)) {
+    throw new ConfigError("invalid_id", "Provider id must not contain slashes or control characters");
   }
   return cleaned;
 }
@@ -556,4 +707,8 @@ module.exports = {
   catalogProviderType,
   importCatalogProvider,
   fetchProviderRemoteModels,
+  inferEffortsFromId,
+  normalizeModelLookupId,
+  stripVersionToken,
+  extractRemoteModelMeta,
 };

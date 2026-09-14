@@ -16,6 +16,9 @@ const {
   catalogProviderType,
   importCatalogProvider,
   fetchProviderRemoteModels,
+  inferEffortsFromId,
+  normalizeModelLookupId,
+  extractRemoteModelMeta,
 } = require("../src/catalog");
 
 const SAMPLE_CATALOG = {
@@ -184,9 +187,13 @@ describe("catalog", () => {
     );
   });
 
-  it("rejects provider ids with invalid characters", () => {
+  it("rejects provider ids with slashes or control characters", () => {
     assert.throws(
-      () => importCatalogProvider(tmp, { providerId: "bad id" }),
+      () => importCatalogProvider(tmp, { providerId: "a/b" }),
+      (e) => e.code === "invalid_id"
+    );
+    assert.throws(
+      () => importCatalogProvider(tmp, { providerId: "tab\tid" }),
       (e) => e.code === "invalid_id"
     );
   });
@@ -289,5 +296,170 @@ api_key = "sk-test"
       () => fetchProviderRemoteModels(home, "ghost"),
       (e) => e.code === "not_found"
     );
+  });
+
+  it("imports dotted provider ids like wafer.ai from the catalog", () => {
+    const home = path.join(tmp, "dotted-home");
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "config.toml"), "", "utf8");
+    const result = importCatalogProvider(home, { providerId: "wafer.ai", apiKey: "sk-x" });
+    assert.equal(result.providerId, "wafer.ai");
+    assert.ok(result.modelsImported > 0, "dotted catalog id imports its models");
+    const { loadConfig } = require("../src/config-store");
+    const doc = loadConfig(home);
+    assert.ok(doc.providers["wafer.ai"], "provider key stored with the dot");
+    assert.equal(doc.models["wafer.ai/Kimi-K2.6"].provider, "wafer.ai");
+  });
+
+  it("accepts spaces in provider ids but still rejects slashes", () => {
+    const home = path.join(tmp, "spaceid-home");
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "config.toml"), "", "utf8");
+    // kimi-code allows spaces ("Little Jochen"); so must we.
+    const saved = require("../src/config-store").saveProvider(home, {
+      id: "Little Jochen",
+      type: "openai",
+      baseUrl: "https://cpa.example.cn/v1",
+    });
+    assert.ok(saved.providers.some((p) => p.id === "Little Jochen"));
+    assert.throws(
+      () => importCatalogProvider(home, { providerId: "a/b" }),
+      (e) => e.code === "invalid_id"
+    );
+    assert.throws(
+      () => importCatalogProvider(home, { providerId: "line\nbreak" }),
+      (e) => e.code === "invalid_id"
+    );
+  });
+
+  it("infers efforts from reasoning-looking model ids", () => {
+    for (const id of ["kimi-k2-thinking", "deepseek-r1", "o3-mini", "claude-4-reasoner"]) {
+      const inferred = inferEffortsFromId(id);
+      assert.deepEqual(inferred?.supportEfforts, ["low", "medium", "high"], id);
+      assert.equal(inferred?.inferred, true, id);
+    }
+    // Plain chat models must not be misclassified.
+    for (const id of ["gpt-4o", "grok-4", "plain-chat", "my-custom"]) {
+      assert.equal(inferEffortsFromId(id), null, id);
+    }
+    assert.equal(normalizeModelLookupId("vendor/model:free"), "vendor/model");
+    assert.equal(normalizeModelLookupId("gemini-3-pro-latest"), "gemini-3-pro");
+  });
+
+  it("enriches fetched models via fuzzy ids and name inference", async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: "kimi-k2.5:free" }, // catalog variant → fuzzy hit
+            { id: "my-reasoning-model" }, // unknown but reasoning-looking → inferred
+            { id: "plain-chat" }, // unknown, no efforts
+          ],
+        })
+      );
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const home = path.join(tmp, "fuzzy-home");
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(
+      path.join(home, "config.toml"),
+      `[providers.demo]\ntype = "openai"\nbase_url = "https://x/v1"\napi_key = "k"\n`,
+      "utf8"
+    );
+    try {
+      const result = await fetchProviderRemoteModels(home, "demo", {
+        url: `http://127.0.0.1:${server.address().port}/models`,
+      });
+      const variant = result.models.find((m) => m.id === "kimi-k2.5:free");
+      assert.ok(variant.capabilities.includes("thinking"), "fuzzy id picked up catalog caps");
+      assert.equal(variant.inferred, undefined, "catalog hit is not marked inferred");
+      const guessed = result.models.find((m) => m.id === "my-reasoning-model");
+      assert.deepEqual(guessed.supportEfforts, ["low", "medium", "high"]);
+      assert.equal(guessed.defaultEffort, "high", "kimi-code default persisted");
+      assert.equal(guessed.inferred, true);
+      assert.ok(guessed.capabilities.includes("thinking"), "inferred caps merged in");
+      const plain = result.models.find((m) => m.id === "plain-chat");
+      assert.equal(plain.supportEfforts, undefined);
+      assert.equal(plain.defaultEffort, undefined);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("parses openrouter-style metadata from the provider response", () => {
+    const meta = extractRemoteModelMeta({
+      id: "DeepSeek-V4.1-Flash",
+      name: "DeepSeek V4 Flash",
+      context_length: 1048576,
+      architecture: { input_modalities: ["text", "image"] },
+      supported_parameters: ["temperature", "tools", "reasoning_effort"],
+      top_provider: { max_completion_tokens: 131072 },
+    });
+    assert.equal(meta.displayName, "DeepSeek V4 Flash");
+    assert.equal(meta.context, 1048576);
+    assert.equal(meta.maxOutputSize, 131072);
+    assert.ok(meta.capabilities.includes("image_in"));
+    assert.ok(meta.capabilities.includes("thinking"), "reasoning_effort implies thinking");
+    assert.ok(meta.capabilities.includes("tool_use"));
+
+    // A bare OpenAI shape carries no metadata beyond the id.
+    const bare = extractRemoteModelMeta({ id: "x", object: "model", owned_by: "y" });
+    assert.equal(bare.context, undefined);
+    assert.equal(bare.displayName, undefined);
+    assert.deepEqual(bare.capabilities, ["tool_use"], "chat default matches the catalog");
+
+    // supported_parameters without "tools" means no tool_use claim.
+    const noTools = extractRemoteModelMeta({ id: "x", supported_parameters: ["temperature"] });
+    assert.deepEqual(noTools.capabilities, undefined);
+  });
+
+  it("falls back to provider-declared context and marks version matches approximate", async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            // Version-stripped catalog hit (deepseek-v4-flash family).
+            { id: "deepseek-flash" },
+            // Catalog miss, but the provider itself declares rich metadata.
+            {
+              id: "brand-new-unknown",
+              name: "Brand New",
+              context_length: 262144,
+              architecture: { input_modalities: ["text", "image"] },
+              supported_parameters: ["temperature", "tools"],
+            },
+          ],
+        })
+      );
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const home = path.join(tmp, "approx-home");
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(
+      path.join(home, "config.toml"),
+      `[providers.demo]\ntype = "openai"\nbase_url = "https://x/v1"\napi_key = "k"\n`,
+      "utf8"
+    );
+    try {
+      const result = await fetchProviderRemoteModels(home, "demo", {
+        url: `http://127.0.0.1:${server.address().port}/models`,
+      });
+      const stripped = result.models.find((m) => m.id === "deepseek-flash");
+      assert.equal(stripped.approx, true, "version-stripped match is flagged");
+      assert.ok(stripped.context > 0, "family metadata provides a context");
+      assert.ok(stripped.supportEfforts.length > 0, "family metadata provides tiers");
+
+      const declared = result.models.find((m) => m.id === "brand-new-unknown");
+      assert.equal(declared.context, 262144, "provider-declared context used");
+      assert.equal(declared.displayName, "Brand New");
+      assert.ok(declared.capabilities.includes("image_in"));
+      assert.ok(declared.capabilities.includes("tool_use"));
+      assert.equal(declared.approx, undefined, "no catalog hit at all is not approximate");
+      assert.equal(declared.supportEfforts, undefined, "non-reasoning id gets no tiers");
+    } finally {
+      server.close();
+    }
   });
 });

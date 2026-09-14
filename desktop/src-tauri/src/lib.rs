@@ -1628,10 +1628,13 @@ fn normalize_id(raw: &str, label: &str) -> Result<String, String> {
     if id.is_empty() {
         return Err(format!("invalid_id: {} must not be empty", label));
     }
-    let re = Regex::new(r"^[A-Za-z0-9_-]+$").unwrap();
-    if !re.is_match(&id) {
+    // kimi-code imposes no charset limit on provider ids (spaces, dots, CJK are
+    // all legal — e.g. "Little Jochen", "wafer.ai"). Only reject what would
+    // break TOML keys, URL paths or the `<provider>/<model>` alias shape.
+    let re = Regex::new(r"[\u{0000}-\u{001f}\u{007f}/\\]").unwrap();
+    if re.is_match(&id) {
         return Err(format!(
-            "invalid_id: {} may only contain letters, digits, '-' and '_'",
+            "invalid_id: {} must not contain slashes or control characters",
             label
         ));
     }
@@ -2808,13 +2811,19 @@ fn default_provider_base_url(type_: &str) -> Option<&'static str> {
     }
 }
 
-/// Mirrors catalog.js `normalizeProviderKey`: same id whitelist as
-/// `normalize_id`, but one message for every rejection (including empty).
+/// Mirrors catalog.js `normalizeProviderKey`: same rules as `normalize_id`
+/// (any charset except slashes and control characters), with its own fixed
+/// label and an explicit empty check.
 fn normalize_provider_key(raw: &str) -> Result<String, String> {
     let id = raw.trim().to_string();
-    let re = Regex::new(r"^[A-Za-z0-9_-]+$").unwrap();
-    if !re.is_match(&id) {
-        return Err("invalid_id: Provider id may only contain letters, digits, '-' and '_'".into());
+    if id.is_empty() {
+        return Err("invalid_id: Provider id must not be empty".into());
+    }
+    let re = Regex::new(r"[\u{0000}-\u{001f}\u{007f}/\\]").unwrap();
+    if re.is_match(&id) {
+        return Err(
+            "invalid_id: Provider id must not contain slashes or control characters".into(),
+        );
     }
     Ok(id)
 }
@@ -2840,26 +2849,234 @@ fn http_get_json(url: &str, headers: &[(&str, String)]) -> Result<serde_json::Va
         .map_err(|e| e.to_string())
 }
 
-/// id → normalized catalog metadata across all providers of a catalog
-/// document; the first provider to define an id wins, mirroring
-/// catalog.js `catalogModelIndex`.
-fn catalog_model_index_from(data: &serde_json::Value) -> HashMap<String, serde_json::Value> {
-    let mut map: HashMap<String, serde_json::Value> = HashMap::new();
+/// Normalize a model id for fuzzy catalog lookup: lowercase, then strip one
+/// variant suffix — mirrors catalog.js `normalizeModelLookupId`.
+fn normalize_model_lookup_id(id: &str) -> String {
+    let mut s = id.to_lowercase();
+    for suffix in [":free", ":nitro", ":extended", ":beta", ":preview"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    for suffix in ["-latest", "-preview"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    s
+}
+
+/// Second fuzzy layer: drop an inline version token so `deepseek-flash` finds
+/// `deepseek-v4-flash` (mirrors catalog.js `stripVersionToken`, which is
+/// global and lower-case only). The regex crate has no lookahead, so the
+/// `(?=-|$)` guard is checked on the match end instead.
+fn strip_version_token(id: &str) -> String {
+    let re = Regex::new(r"(?:^|-)v[0-9]+(?:\.[0-9]+)?").unwrap();
+    let mut out = String::new();
+    let mut last = 0;
+    for m in re.find_iter(id) {
+        if m.end() < id.len() && !id[m.end()..].starts_with('-') {
+            continue;
+        }
+        out.push_str(&id[last..m.start()]);
+        last = m.end();
+    }
+    out.push_str(&id[last..]);
+    out
+}
+
+/// Metadata from the provider's own `/models` response. OpenRouter-style
+/// gateways answer with far more than ids (context_length, architecture,
+/// supported_parameters, top_provider) — mirrored from catalog.js
+/// `extractRemoteModelMeta` so fetched entries are config-ready even when the
+/// catalog has no entry for the id.
+fn extract_remote_model_meta(item: &serde_json::Value) -> serde_json::Value {
+    fn round_positive(v: Option<&serde_json::Value>) -> Option<i64> {
+        let n = v.and_then(|v| v.as_f64())?;
+        if n.is_finite() && n > 0.0 {
+            Some(n.round() as i64)
+        } else {
+            None
+        }
+    }
+    fn string_list(v: Option<&serde_json::Value>) -> Option<Vec<String>> {
+        v.and_then(|v| v.as_array()).map(|a| {
+            a.iter()
+                .filter_map(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+    }
+
+    let arch = item.get("architecture").and_then(|v| v.as_object());
+    let top = item.get("top_provider").and_then(|v| v.as_object());
+    let context = round_positive(item.get("context_length"))
+        .or_else(|| round_positive(item.get("context_window")))
+        .or_else(|| round_positive(item.get("max_context_length")))
+        .or_else(|| round_positive(item.get("context")));
+    let max_output = round_positive(item.get("max_output_tokens"))
+        .or_else(|| round_positive(item.get("max_completion_tokens")))
+        .or_else(|| top.and_then(|t| round_positive(t.get("max_completion_tokens"))));
+    let inputs = arch
+        .and_then(|a| string_list(a.get("input_modalities")))
+        .or_else(|| string_list(item.get("input_modalities")))
+        .or_else(|| {
+            item.get("modalities")
+                .and_then(|v| v.as_object())
+                .and_then(|m| string_list(m.get("input")))
+        });
+    let params: Vec<String> = string_list(item.get("supported_parameters"))
+        .unwrap_or_default()
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    let mut caps: Vec<String> = Vec::new();
+    if let Some(inputs) = &inputs {
+        if inputs.iter().any(|s| s == "image") {
+            caps.push("image_in".into());
+        }
+        if inputs.iter().any(|s| s == "video") {
+            caps.push("video_in".into());
+        }
+        if inputs.iter().any(|s| s == "audio") {
+            caps.push("audio_in".into());
+        }
+    }
+    if item.get("reasoning").and_then(|v| v.as_bool()) == Some(true)
+        || params
+            .iter()
+            .any(|p| p.starts_with("reasoning") || p == "include_reasoning")
+    {
+        caps.push("thinking".into());
+    }
+    // `supported_parameters` is authoritative when present and non-empty;
+    // otherwise assume tool_use like the catalog does for chat models.
+    let tool_call_ok = item.get("tool_call").and_then(|v| v.as_bool()) != Some(false);
+    if tool_call_ok && (params.is_empty() || params.iter().any(|p| p == "tools")) {
+        caps.push("tool_use".into());
+    }
+
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.get("display_name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut out = serde_json::Map::new();
+    if let Some(n) = name {
+        out.insert("displayName".into(), serde_json::Value::String(n.to_string()));
+    }
+    if let Some(c) = context {
+        out.insert("context".into(), serde_json::Value::from(c));
+    }
+    if let Some(m) = max_output {
+        out.insert("maxOutputSize".into(), serde_json::Value::from(m));
+    }
+    if !caps.is_empty() {
+        out.insert(
+            "capabilities".into(),
+            serde_json::Value::Array(caps.into_iter().map(serde_json::Value::String).collect()),
+        );
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Reasoning-looking ids, mirroring catalog.js `REASONING_ID_PATTERNS`.
+/// Compiled once — the fetch loop tests these against every remote id.
+fn reasoning_id_patterns() -> &'static [Regex] {
+    static PATTERNS: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            r"(?i)(?:^|[-_.:/])thinking(?:$|[-_.:/])",
+            r"(?i)(?:^|[-_.:/])reasoning(?:$|[-_.:/])",
+            r"(?i)(?:^|[-_.:/])r1(?:$|[-_.:/])",
+            r"(?i)deepseek-r[0-9]",
+            r"(?i)(?:^|[-_.:/])o[134](?:$|[-_.:/])",
+            r"(?i)qwen.*think",
+            r"(?i)(?:^|[-_.:/])reasoner(?:$|[-_.:/])",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("reasoning id pattern"))
+        .collect()
+    })
+}
+
+/// Conservative fallback when the catalog has no entry: reasoning-looking ids
+/// get the tier set kimi-code assumes for budget thinking (low/medium/high),
+/// flagged `inferred` so the UI can mark the guess.
+fn infer_efforts_from_id(id: &str) -> Option<serde_json::Value> {
+    if !reasoning_id_patterns().iter().any(|re| re.is_match(id)) {
+        return None;
+    }
+    Some(serde_json::json!({
+        "capabilities": ["thinking", "tool_use"],
+        "supportEfforts": ["low", "medium", "high"],
+        "inferred": true,
+    }))
+}
+
+/// Tri-layer catalog lookup: raw ids, variant-stripped lowercase keys, and
+/// version-stripped keys, so `:free` / `-latest` suffixes and `v4` tokens
+/// still find their base model.
+struct CatalogModelIndex {
+    exact: HashMap<String, serde_json::Value>,
+    fuzzy: HashMap<String, serde_json::Value>,
+    by_version: HashMap<String, serde_json::Value>,
+}
+
+impl CatalogModelIndex {
+    /// Exact id → variant-stripped → version-stripped. The flag marks the
+    /// latter two so the UI stays honest (catalog.js `lookupCatalogMeta`;
+    /// its `fuzzy` becomes the `approx` wire field).
+    fn lookup(&self, id: &str) -> (Option<&serde_json::Value>, bool) {
+        if let Some(hit) = self.exact.get(id) {
+            return (Some(hit), false);
+        }
+        let key = normalize_model_lookup_id(id);
+        if let Some(hit) = self.fuzzy.get(&key) {
+            return (Some(hit), true);
+        }
+        if let Some(hit) = self.by_version.get(&strip_version_token(&key)) {
+            return (Some(hit), true);
+        }
+        (None, false)
+    }
+}
+
+/// Build the three lookup tables from a catalog document; the first provider
+/// to define a key wins, mirroring catalog.js `catalogModelIndex`.
+fn catalog_model_index_from(data: &serde_json::Value) -> CatalogModelIndex {
+    let mut index = CatalogModelIndex {
+        exact: HashMap::new(),
+        fuzzy: HashMap::new(),
+        by_version: HashMap::new(),
+    };
     if let Some(providers) = data.get("providers").and_then(|v| v.as_array()) {
         for p in providers {
             for m in catalog_provider_models(p) {
                 if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                    map.entry(id.to_string()).or_insert(m);
+                    let key = normalize_model_lookup_id(id);
+                    index.exact.entry(id.to_string()).or_insert_with(|| m.clone());
+                    index.fuzzy.entry(key.clone()).or_insert_with(|| m.clone());
+                    index.by_version.entry(strip_version_token(&key)).or_insert(m);
                 }
             }
         }
     }
-    map
+    index
 }
 
 /// Metadata index for enriching a live `/models` response. Built from the
 /// bundled snapshot so it works offline without a network round-trip.
-fn catalog_model_index() -> Result<HashMap<String, serde_json::Value>, String> {
+fn catalog_model_index() -> Result<CatalogModelIndex, String> {
     let data = builtin_catalog_data()?;
     Ok(catalog_model_index_from(&data))
 }
@@ -2872,18 +3089,8 @@ fn remote_models_from_payload(
     payload: &serde_json::Value,
     provider_id: &str,
     configured: &HashSet<String>,
-    index: &HashMap<String, serde_json::Value>,
+    index: &CatalogModelIndex,
 ) -> Vec<serde_json::Value> {
-    const META_FIELDS: [(&str, &str); 8] = [
-        ("name", "displayName"),
-        ("context", "context"),
-        ("maxInputSize", "maxInputSize"),
-        ("maxOutputSize", "maxOutputSize"),
-        ("capabilities", "capabilities"),
-        ("reasoningKey", "reasoningKey"),
-        ("supportEfforts", "supportEfforts"),
-        ("offEffort", "offEffort"),
-    ];
     let mut seen: HashSet<String> = HashSet::new();
     let mut models: Vec<serde_json::Value> = Vec::new();
     if let Some(items) = payload.get("data").and_then(|v| v.as_array()) {
@@ -2897,6 +3104,17 @@ fn remote_models_from_payload(
                 continue;
             }
             let alias = format!("{}/{}", provider_id, id);
+            let (meta, fuzzy) = index.lookup(id);
+            let remote = extract_remote_model_meta(item);
+            let inferred = if meta.is_some() {
+                None
+            } else {
+                infer_efforts_from_id(id)
+            };
+            let efforts = meta
+                .and_then(|m| m.get("supportEfforts"))
+                .or_else(|| inferred.as_ref().and_then(|v| v.get("supportEfforts")));
+
             let mut obj = serde_json::Map::new();
             obj.insert("id".into(), serde_json::Value::String(id.to_string()));
             obj.insert("alias".into(), serde_json::Value::String(alias.clone()));
@@ -2904,12 +3122,78 @@ fn remote_models_from_payload(
                 "configured".into(),
                 serde_json::Value::Bool(configured.contains(&alias)),
             );
-            if let Some(meta) = index.get(id) {
-                for (src, dst) in META_FIELDS {
-                    if let Some(v) = meta.get(src) {
-                        obj.insert(dst.into(), v.clone());
+            // Catalog data wins where it has data (checked community values);
+            // the provider's own response fills the gaps.
+            if let Some(v) = meta
+                .and_then(|m| m.get("name"))
+                .or_else(|| remote.get("displayName"))
+            {
+                obj.insert("displayName".into(), v.clone());
+            }
+            if let Some(v) = meta
+                .and_then(|m| m.get("context"))
+                .or_else(|| remote.get("context"))
+            {
+                obj.insert("context".into(), v.clone());
+            }
+            if let Some(v) = meta.and_then(|m| m.get("maxInputSize")) {
+                obj.insert("maxInputSize".into(), v.clone());
+            }
+            if let Some(v) = meta
+                .and_then(|m| m.get("maxOutputSize"))
+                .or_else(|| remote.get("maxOutputSize"))
+            {
+                obj.insert("maxOutputSize".into(), v.clone());
+            }
+            // Capabilities merge in catalog → provider-response → name-guess
+            // order, de-duplicated (catalog.js spreads the same three lists).
+            let mut caps: Vec<serde_json::Value> = Vec::new();
+            for source in [
+                meta.and_then(|m| m.get("capabilities")),
+                remote.get("capabilities"),
+                inferred.as_ref().and_then(|v| v.get("capabilities")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(list) = source.as_array() {
+                    for c in list {
+                        if !caps.contains(c) {
+                            caps.push(c.clone());
+                        }
                     }
                 }
+            }
+            if !caps.is_empty() {
+                obj.insert("capabilities".into(), serde_json::Value::Array(caps));
+            }
+            if let Some(v) = meta.and_then(|m| m.get("reasoningKey")) {
+                obj.insert("reasoningKey".into(), v.clone());
+            }
+            if let Some(e) = efforts {
+                obj.insert("supportEfforts".into(), e.clone());
+            }
+            if let Some(v) = meta.and_then(|m| m.get("offEffort")) {
+                obj.insert("offEffort".into(), v.clone());
+            }
+            // Same rule kimi-code applies at resolve time: default to "high"
+            // when the tier set supports it, so the saved config is
+            // self-contained.
+            if efforts
+                .and_then(|e| e.as_array())
+                .map(|a| a.iter().any(|v| v.as_str() == Some("high")))
+                .unwrap_or(false)
+            {
+                obj.insert(
+                    "defaultEffort".into(),
+                    serde_json::Value::String("high".into()),
+                );
+            }
+            if inferred.is_some() {
+                obj.insert("inferred".into(), serde_json::Value::Bool(true));
+            }
+            if fuzzy {
+                obj.insert("approx".into(), serde_json::Value::Bool(true));
             }
             models.push(serde_json::Value::Object(obj));
         }
@@ -3609,8 +3893,8 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("max_context_size"), "context required: {}", err);
 
-        let err = save_provider_impl(&home, "bad id!", Some("openai"), None, None, None).unwrap_err();
-        assert!(err.contains("invalid_id"), "id whitelist enforced: {}", err);
+        let err = save_provider_impl(&home, "bad/id", Some("openai"), None, None, None).unwrap_err();
+        assert!(err.contains("invalid_id"), "slashes stay rejected: {}", err);
 
         let _ = fs::remove_dir_all(&home);
     }
@@ -3790,8 +4074,11 @@ mod tests {
         let err = reveal_provider_api_key_impl(&home, "ghost").unwrap_err();
         assert_eq!(err, "not_found: Provider \"ghost\" does not exist");
 
-        let err = reveal_provider_api_key_impl(&home, "bad id!").unwrap_err();
-        assert!(err.starts_with("invalid_id"), "id whitelist enforced: {}", err);
+        let err = reveal_provider_api_key_impl(&home, "bad/id").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_id: Provider id must not contain slashes or control characters"
+        );
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -3877,8 +4164,11 @@ mod tests {
             "invalid_value: Model \"prov/m1\" must define a positive max_context_size"
         );
 
-        let err = save_models_bulk_impl(&home, "bad id!", &[bulk_item("m1")]).unwrap_err();
-        assert!(err.starts_with("invalid_id"), "id whitelist enforced: {}", err);
+        let err = save_models_bulk_impl(&home, "bad/id", &[bulk_item("m1")]).unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_id: Provider id must not contain slashes or control characters"
+        );
 
         // a failing later item aborts the whole batch without a partial write
         let models = vec![
@@ -3907,14 +4197,11 @@ mod tests {
         let err = fetch_provider_models_impl(&home, "ghost").unwrap_err();
         assert_eq!(err, "not_found: Provider \"ghost\" is not configured");
         let err = fetch_provider_models_impl(&home, "").unwrap_err();
+        assert_eq!(err, "invalid_id: Provider id must not be empty");
+        let err = fetch_provider_models_impl(&home, "bad/id").unwrap_err();
         assert_eq!(
             err,
-            "invalid_id: Provider id may only contain letters, digits, '-' and '_'"
-        );
-        let err = fetch_provider_models_impl(&home, "bad id!").unwrap_err();
-        assert_eq!(
-            err,
-            "invalid_id: Provider id may only contain letters, digits, '-' and '_'"
+            "invalid_id: Provider id must not contain slashes or control characters"
         );
 
         // no base_url and no default for the type
@@ -4009,9 +4296,17 @@ mod tests {
             "catalog metadata merged: {}",
             known
         );
+        assert_eq!(
+            known["defaultEffort"].as_str(),
+            Some("high"),
+            "effort default carried from the catalog: {}",
+            known
+        );
+        assert!(known.get("inferred").is_none(), "catalog hit is not inferred: {}", known);
         let unknown = &out["models"][1];
         assert_eq!(unknown["id"].as_str(), Some("never-heard-of-it"));
         assert!(unknown.get("context").is_none(), "unknown id stays bare: {}", unknown);
+        assert!(unknown.get("inferred").is_none(), "no reasoning hint in the id: {}", unknown);
 
         let head = rx
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -4076,7 +4371,9 @@ mod tests {
     #[test]
     fn catalog_model_index_indexes_builtin_snapshot_metadata() {
         let index = catalog_model_index().unwrap();
-        let k3 = index.get("kimi-k3").expect("kimi-k3 is in the bundled snapshot");
+        let (k3, exact_hit) = index.lookup("kimi-k3");
+        assert!(!exact_hit, "raw id is an exact hit");
+        let k3 = k3.expect("kimi-k3 is in the bundled snapshot");
         assert!(k3["context"].as_i64().unwrap_or(0) > 0, "context indexed: {}", k3);
         assert!(
             k3["supportEfforts"]
@@ -4095,6 +4392,33 @@ mod tests {
             k3
         );
 
+        // Variant ids reach their base model through the fuzzy table.
+        let (variant, fuzzy) = index.lookup("kimi-k2.5:free");
+        assert!(fuzzy, "variant suffix is an approximate match");
+        let variant = variant.expect("kimi-k2.5 is in the bundled snapshot");
+        assert!(
+            variant["capabilities"]
+                .as_array()
+                .map(|c| c.iter().any(|v| v.as_str() == Some("thinking")))
+                .unwrap_or(false),
+            "fuzzy lookup picked up catalog caps: {}",
+            variant
+        );
+
+        // Version-stripped ids reach their family through the third table.
+        let (family, approx) = index.lookup("deepseek-flash");
+        assert!(approx, "version-stripped hit is flagged approximate");
+        let family = family.expect("deepseek-v4-flash is in the bundled snapshot");
+        assert!(family["context"].as_i64().unwrap_or(0) > 0, "family context: {}", family);
+        assert!(
+            family["supportEfforts"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "family tiers: {}",
+            family
+        );
+
         // Enrichment end-to-end (index → payload merge) without any network.
         let models = remote_models_from_payload(
             &serde_json::json!({ "data": [{ "id": "kimi-k3" }] }),
@@ -4105,6 +4429,9 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert!(models[0]["context"].as_i64().unwrap_or(0) > 0, "metadata merged: {}", models[0]);
         assert!(models[0]["supportEfforts"].is_array(), "efforts merged: {}", models[0]);
+        assert_eq!(models[0]["defaultEffort"].as_str(), Some("high"), "{}", models[0]);
+        assert!(models[0].get("inferred").is_none(), "catalog hit is not inferred: {}", models[0]);
+        assert!(models[0].get("approx").is_none(), "exact hit is not approximate: {}", models[0]);
     }
 
     #[test]
@@ -4119,8 +4446,12 @@ mod tests {
                 { "nope": true }
             ]
         });
-        let mut index: HashMap<String, serde_json::Value> = HashMap::new();
-        index.insert(
+        let mut index = CatalogModelIndex {
+            exact: HashMap::new(),
+            fuzzy: HashMap::new(),
+            by_version: HashMap::new(),
+        };
+        index.exact.insert(
             "a-model".to_string(),
             serde_json::json!({
                 "id": "a-model",
@@ -4141,20 +4472,28 @@ mod tests {
         assert_eq!(models[0]["configured"].as_bool(), Some(true));
         assert_eq!(models[0]["displayName"].as_str(), Some("A Model"));
         assert_eq!(models[0]["context"].as_i64(), Some(1000));
+        // the bare provider response contributes the chat-default tool_use cap
+        assert_eq!(models[0]["capabilities"], serde_json::json!(["tool_use"]));
         assert_eq!(models[0]["supportEfforts"][0].as_str(), Some("low"));
         assert_eq!(models[0]["offEffort"].as_str(), Some("none"));
+        assert_eq!(models[0]["defaultEffort"].as_str(), Some("high"));
+        assert!(models[0].get("inferred").is_none(), "catalog hit keeps inferred off");
+        assert!(models[0].get("approx").is_none(), "exact hit is not approximate");
 
         assert_eq!(models[1]["alias"].as_str(), Some("prov/b-model"));
         assert_eq!(models[1]["configured"].as_bool(), Some(false));
+        assert_eq!(models[1]["capabilities"], serde_json::json!(["tool_use"]));
         for key in [
             "displayName",
             "context",
             "maxInputSize",
             "maxOutputSize",
-            "capabilities",
             "reasoningKey",
             "supportEfforts",
             "offEffort",
+            "defaultEffort",
+            "inferred",
+            "approx",
         ] {
             assert!(
                 models[1].get(key).is_none(),
@@ -4163,5 +4502,226 @@ mod tests {
                 models[1]
             );
         }
+    }
+
+    #[test]
+    fn remote_models_from_payload_fuzzy_matches_and_infers_efforts() {
+        let payload = serde_json::json!({
+            "data": [
+                { "id": "kimi-k2.5:free" },
+                { "id": "deepseek-flash" },
+                { "id": "my-reasoning-model" },
+                { "id": "plain-chat" },
+                {
+                    "id": "brand-new-unknown",
+                    "name": "Brand New",
+                    "context_length": 262144,
+                    "architecture": { "input_modalities": ["text", "image"] },
+                    "supported_parameters": ["temperature", "tools"]
+                }
+            ]
+        });
+        let index = catalog_model_index().unwrap();
+
+        let models = remote_models_from_payload(&payload, "demo", &HashSet::new(), &index);
+
+        let variant = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("kimi-k2.5:free"))
+            .expect("variant id present");
+        assert!(
+            variant["capabilities"]
+                .as_array()
+                .map(|c| c.iter().any(|v| v.as_str() == Some("thinking")))
+                .unwrap_or(false),
+            "fuzzy id picked up catalog caps: {}",
+            variant
+        );
+        assert_eq!(variant["approx"], serde_json::Value::Bool(true));
+        assert!(variant.get("inferred").is_none(), "catalog hit is not marked inferred");
+
+        let stripped = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("deepseek-flash"))
+            .expect("version-stripped id present");
+        assert_eq!(stripped["approx"], serde_json::Value::Bool(true));
+        assert!(stripped["context"].as_i64().unwrap_or(0) > 0, "{}", stripped);
+        assert!(
+            stripped["supportEfforts"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false),
+            "{}",
+            stripped
+        );
+
+        let guessed = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("my-reasoning-model"))
+            .expect("guessed id present");
+        assert_eq!(
+            guessed["supportEfforts"],
+            serde_json::json!(["low", "medium", "high"])
+        );
+        // merge order is catalog → provider response → name guess, deduped:
+        // the bare response contributes tool_use, the guess adds thinking
+        assert_eq!(guessed["capabilities"], serde_json::json!(["tool_use", "thinking"]));
+        assert_eq!(guessed["defaultEffort"].as_str(), Some("high"), "{}", guessed);
+        assert_eq!(guessed["inferred"], serde_json::Value::Bool(true));
+        assert!(
+            guessed.get("context").is_none(),
+            "name guess adds no catalog fields: {}",
+            guessed
+        );
+
+        let plain = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("plain-chat"))
+            .expect("plain id present");
+        assert_eq!(plain["capabilities"], serde_json::json!(["tool_use"]));
+        assert!(plain.get("supportEfforts").is_none(), "{}", plain);
+        assert!(plain.get("defaultEffort").is_none(), "{}", plain);
+        assert!(plain.get("inferred").is_none(), "{}", plain);
+        assert!(plain.get("approx").is_none(), "{}", plain);
+
+        let declared = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("brand-new-unknown"))
+            .expect("declared id present");
+        assert_eq!(declared["context"].as_i64(), Some(262144), "{}", declared);
+        assert_eq!(declared["displayName"].as_str(), Some("Brand New"));
+        assert_eq!(
+            declared["capabilities"],
+            serde_json::json!(["image_in", "tool_use"])
+        );
+        assert!(declared.get("approx").is_none(), "no catalog hit at all: {}", declared);
+        assert!(declared.get("supportEfforts").is_none(), "{}", declared);
+    }
+
+    #[test]
+    fn infer_efforts_from_id_flags_reasoning_models_only() {
+        for id in ["kimi-k2-thinking", "deepseek-r1", "o3-mini", "claude-4-reasoner"] {
+            let inferred = infer_efforts_from_id(id).unwrap_or_else(|| panic!("{} must infer", id));
+            assert_eq!(
+                inferred["supportEfforts"],
+                serde_json::json!(["low", "medium", "high"]),
+                "{}",
+                id
+            );
+            assert_eq!(
+                inferred["capabilities"],
+                serde_json::json!(["thinking", "tool_use"]),
+                "{}",
+                id
+            );
+            assert_eq!(inferred["inferred"], serde_json::Value::Bool(true), "{}", id);
+        }
+        // Plain chat models must not be misclassified.
+        for id in ["gpt-4o", "grok-4", "plain-chat", "my-custom"] {
+            assert!(infer_efforts_from_id(id).is_none(), "{} must not infer", id);
+        }
+
+        assert_eq!(normalize_model_lookup_id("vendor/model:free"), "vendor/model");
+        assert_eq!(normalize_model_lookup_id("gemini-3-pro-latest"), "gemini-3-pro");
+
+        assert_eq!(strip_version_token("deepseek-v4-flash"), "deepseek-flash");
+        assert_eq!(strip_version_token("deepseek-v4"), "deepseek");
+        assert_eq!(strip_version_token("v4-model"), "-model");
+        assert_eq!(strip_version_token("deepseek-flash"), "deepseek-flash");
+        assert_eq!(
+            strip_version_token("DeepSeek-V4.1-Flash"),
+            "DeepSeek-V4.1-Flash",
+            "catalog.js strips lower-case 'v' only"
+        );
+        assert_eq!(strip_version_token("x-v1-v2"), "x", "global scan, like the /g regex");
+    }
+
+    #[test]
+    fn extract_remote_model_meta_reads_openrouter_shape() {
+        let rich = extract_remote_model_meta(&serde_json::json!({
+            "id": "DeepSeek-V4.1-Flash",
+            "name": "DeepSeek V4 Flash",
+            "context_length": 1048576,
+            "architecture": { "input_modalities": ["text", "image"] },
+            "supported_parameters": ["temperature", "tools", "reasoning_effort"],
+            "top_provider": { "max_completion_tokens": 131072 }
+        }));
+        assert_eq!(rich["displayName"].as_str(), Some("DeepSeek V4 Flash"));
+        assert_eq!(rich["context"].as_i64(), Some(1048576));
+        assert_eq!(rich["maxOutputSize"].as_i64(), Some(131072));
+        assert_eq!(
+            rich["capabilities"],
+            serde_json::json!(["image_in", "thinking", "tool_use"]),
+            "reasoning_effort implies thinking"
+        );
+
+        // A bare OpenAI shape carries no metadata beyond the id.
+        let bare = extract_remote_model_meta(
+            &serde_json::json!({ "id": "x", "object": "model", "owned_by": "y" }),
+        );
+        assert!(bare.get("context").is_none());
+        assert!(bare.get("displayName").is_none());
+        assert_eq!(
+            bare["capabilities"],
+            serde_json::json!(["tool_use"]),
+            "chat default matches the catalog"
+        );
+
+        // supported_parameters without "tools" means no tool_use claim.
+        let no_tools = extract_remote_model_meta(
+            &serde_json::json!({ "id": "x", "supported_parameters": ["temperature"] }),
+        );
+        assert!(no_tools.get("capabilities").is_none(), "{}", no_tools);
+    }
+
+    #[test]
+    fn provider_ids_allow_spaces_dots_and_cjk_but_reject_slashes_and_control_chars() {
+        let home = mk_config_home("roomyid");
+        // kimi-code allows any charset ("Little Jochen", "wafer.ai", CJK) —
+        // every id-consuming path must accept it and round-trip the TOML key.
+        for id in ["wafer.ai", "Little Jochen", "小约陈"] {
+            save_provider_impl(&home, id, Some("google-genai"), Some("sk-x"), None, None).unwrap();
+        }
+        let view = config_view(&home).unwrap();
+        let ids: Vec<&str> = view["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["Little Jochen", "wafer.ai", "小约陈"], "ids stored verbatim");
+
+        let revealed = reveal_provider_api_key_impl(&home, "Little Jochen").unwrap();
+        assert_eq!(revealed["api_key"].as_str(), Some("sk-x"));
+        let out = save_models_bulk_impl(
+            &home,
+            "Little Jochen",
+            &[BulkModelItem {
+                model: "m1".into(),
+                max_context_size: Some(1_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(out["aliases"][0].as_str(), Some("Little Jochen/m1"));
+
+        // fetch validates the id first; with no base_url it stops before any
+        // network call, proving the space id passed validation
+        let err = fetch_provider_models_impl(&home, "Little Jochen").unwrap_err();
+        assert!(err.contains("needs a base_url"), "space id reached the checks: {}", err);
+
+        for bad in ["a/b", "a\\b", "tab\tid", "line\nbreak", "del\u{7f}"] {
+            let err = save_provider_impl(&home, bad, Some("openai"), None, None, None).unwrap_err();
+            assert_eq!(
+                err,
+                "invalid_id: Provider id must not contain slashes or control characters"
+            );
+            let err = fetch_provider_models_impl(&home, bad).unwrap_err();
+            assert_eq!(
+                err,
+                "invalid_id: Provider id must not contain slashes or control characters"
+            );
+        }
+        let _ = fs::remove_dir_all(&home);
     }
 }
