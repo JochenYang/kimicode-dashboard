@@ -1,7 +1,7 @@
 use chrono::{DateTime, Datelike, NaiveDateTime};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -1955,29 +1955,67 @@ fn delete_provider_impl(home: &Path, provider_id: &str) -> Result<serde_json::Va
     config_view(home)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn save_model_impl(
+/// Explicit single-provider secret reveal for the local UI (eye toggle).
+/// Deliberately narrow: one provider, only on explicit request, and never part
+/// of the list view — `config_view` keeps masking api_key everywhere.
+fn reveal_provider_api_key_impl(
     home: &Path,
-    provider_id: Option<&str>,
-    alias: &str,
-    model: Option<&str>,
-    display_name: Option<&str>,
+    provider_id: &str,
+) -> Result<serde_json::Value, String> {
+    let id = normalize_id(provider_id, "Provider id")?;
+    let doc = read_config(home)?;
+    let entry = doc
+        .get("providers")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get(&id))
+        .and_then(|v| v.as_table());
+    let Some(entry) = entry else {
+        return Err(format!("not_found: Provider \"{}\" does not exist", id));
+    };
+    let key = entry
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let Some(key) = key else {
+        return Err(format!("not_found: Provider \"{}\" has no stored api_key", id));
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("id".into(), serde_json::Value::String(id));
+    out.insert("api_key".into(), serde_json::Value::String(key.to_string()));
+    Ok(serde_json::Value::Object(out))
+}
+
+/// Patch fields for one `[models.<alias>]` entry. Empty strings clear a key
+/// (mirrors the delete-on-empty rule of config-store.js).
+#[derive(Default)]
+struct ModelFields {
+    model: Option<String>,
+    display_name: Option<String>,
     max_context_size: Option<i64>,
     max_input_size: Option<i64>,
     max_output_size: Option<i64>,
-    capabilities: Option<&[String]>,
-    support_efforts: Option<&[String]>,
-    default_effort: Option<&str>,
-    off_effort: Option<&str>,
-    reasoning_key: Option<&str>,
+    capabilities: Option<Vec<String>>,
+    support_efforts: Option<Vec<String>>,
+    default_effort: Option<String>,
+    off_effort: Option<String>,
+    reasoning_key: Option<String>,
     adaptive_thinking: Option<bool>,
-) -> Result<serde_json::Value, String> {
+}
+
+/// Validate and merge one model entry into `doc` (no IO). Shared by
+/// `save_model_impl` and `save_models_bulk_impl` so single and bulk saves go
+/// through identical rules; the caller decides when the file is written.
+fn apply_model_to_doc(
+    doc: &mut toml::Table,
+    provider_id: Option<&str>,
+    alias: &str,
+    fields: &ModelFields,
+) -> Result<(), String> {
     let alias = normalize_alias(alias)?;
-    let mut doc = read_config(home)?;
     if !doc.contains_key("models") {
         doc.insert("models".into(), toml::Value::Table(toml::Table::new()));
     }
-    let entry = {
+    let mut entry = {
         let models = doc.get_mut("models").and_then(|v| v.as_table_mut()).expect("models table");
         models
             .get_mut(&alias)
@@ -1985,7 +2023,6 @@ fn save_model_impl(
             .map(|t| t.clone())
             .unwrap_or_else(toml::Table::new)
     };
-    let mut entry = entry;
 
     if let Some(pid) = provider_id {
         let pid = normalize_id(pid, "Provider id")?;
@@ -2004,21 +2041,21 @@ fn save_model_impl(
         entry.remove("protocol");
     }
 
-    set_opt_string(&mut entry, "model", model);
-    set_opt_string(&mut entry, "display_name", display_name);
-    set_opt_string(&mut entry, "reasoning_key", reasoning_key);
-    set_opt_string(&mut entry, "default_effort", default_effort);
-    set_opt_string(&mut entry, "off_effort", off_effort);
-    if let Some(n) = positive_int_i64(max_context_size, "max_context_size", false)? {
+    set_opt_string(&mut entry, "model", fields.model.as_deref());
+    set_opt_string(&mut entry, "display_name", fields.display_name.as_deref());
+    set_opt_string(&mut entry, "reasoning_key", fields.reasoning_key.as_deref());
+    set_opt_string(&mut entry, "default_effort", fields.default_effort.as_deref());
+    set_opt_string(&mut entry, "off_effort", fields.off_effort.as_deref());
+    if let Some(n) = positive_int_i64(fields.max_context_size, "max_context_size", false)? {
         entry.insert("max_context_size".into(), toml::Value::Integer(n));
     }
-    if let Some(n) = positive_int_i64(max_input_size, "max_input_size", false)? {
+    if let Some(n) = positive_int_i64(fields.max_input_size, "max_input_size", false)? {
         entry.insert("max_input_size".into(), toml::Value::Integer(n));
     }
-    if let Some(n) = positive_int_i64(max_output_size, "max_output_size", false)? {
+    if let Some(n) = positive_int_i64(fields.max_output_size, "max_output_size", false)? {
         entry.insert("max_output_size".into(), toml::Value::Integer(n));
     }
-    if let Some(caps) = capabilities {
+    if let Some(caps) = &fields.capabilities {
         entry.insert(
             "capabilities".into(),
             toml::Value::Array(
@@ -2028,7 +2065,7 @@ fn save_model_impl(
             ),
         );
     }
-    if let Some(efforts) = support_efforts {
+    if let Some(efforts) = &fields.support_efforts {
         entry.insert(
             "support_efforts".into(),
             toml::Value::Array(
@@ -2039,7 +2076,7 @@ fn save_model_impl(
             ),
         );
     }
-    if let Some(ad) = adaptive_thinking {
+    if let Some(ad) = fields.adaptive_thinking {
         entry.insert("adaptive_thinking".into(), toml::Value::Boolean(ad));
     }
 
@@ -2076,9 +2113,138 @@ fn save_model_impl(
     }
 
     let models = doc.get_mut("models").and_then(|v| v.as_table_mut()).expect("models table");
-    models.insert(alias.clone(), toml::Value::Table(entry));
+    models.insert(alias, toml::Value::Table(entry));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_model_impl(
+    home: &Path,
+    provider_id: Option<&str>,
+    alias: &str,
+    model: Option<&str>,
+    display_name: Option<&str>,
+    max_context_size: Option<i64>,
+    max_input_size: Option<i64>,
+    max_output_size: Option<i64>,
+    capabilities: Option<&[String]>,
+    support_efforts: Option<&[String]>,
+    default_effort: Option<&str>,
+    off_effort: Option<&str>,
+    reasoning_key: Option<&str>,
+    adaptive_thinking: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    // Kept ahead of the config read so a bad alias is reported even when
+    // config.toml itself is unreadable (config-store.js orders it the same).
+    let alias = normalize_alias(alias)?;
+    let fields = ModelFields {
+        model: model.map(str::to_string),
+        display_name: display_name.map(str::to_string),
+        max_context_size,
+        max_input_size,
+        max_output_size,
+        capabilities: capabilities.map(|c| c.to_vec()),
+        support_efforts: support_efforts.map(|e| e.to_vec()),
+        default_effort: default_effort.map(str::to_string),
+        off_effort: off_effort.map(str::to_string),
+        reasoning_key: reasoning_key.map(str::to_string),
+        adaptive_thinking,
+    };
+    let mut doc = read_config(home)?;
+    apply_model_to_doc(&mut doc, provider_id, &alias, &fields)?;
     write_config(home, &doc)?;
     config_view(home)
+}
+
+/// One item of the bulk save payload (Tauri invoke sends camelCase).
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct BulkModelItem {
+    model: String,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    max_context_size: Option<i64>,
+    #[serde(default)]
+    max_input_size: Option<i64>,
+    #[serde(default)]
+    max_output_size: Option<i64>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    support_efforts: Option<Vec<String>>,
+    #[serde(default)]
+    default_effort: Option<String>,
+    #[serde(default)]
+    off_effort: Option<String>,
+    #[serde(default)]
+    reasoning_key: Option<String>,
+}
+
+/// Create/update several aliases under one provider in a single atomic write
+/// (the "fetch models from provider" dialog). Every item follows
+/// `save_model_impl`'s rules; `alias` defaults to `<providerId>/<model>`.
+fn save_models_bulk_impl(
+    home: &Path,
+    provider_id: &str,
+    models: &[BulkModelItem],
+) -> Result<serde_json::Value, String> {
+    let pid = normalize_id(provider_id, "Provider id")?;
+    if models.is_empty() {
+        return Err("invalid_value: models must be a non-empty array".into());
+    }
+    let mut doc = read_config(home)?;
+    let has = doc
+        .get("providers")
+        .and_then(|v| v.as_table())
+        .map(|t| t.contains_key(&pid))
+        .unwrap_or(false);
+    if !has {
+        return Err(format!("not_found: Provider \"{}\" does not exist", pid));
+    }
+
+    let mut aliases: Vec<String> = Vec::new();
+    for item in models {
+        let fallback = if item.model.is_empty() {
+            String::new()
+        } else {
+            format!("{}/{}", pid, item.model.trim())
+        };
+        let raw_alias = match item.alias.as_deref() {
+            Some(a) if !a.is_empty() => a.to_string(),
+            _ => fallback,
+        };
+        let alias = normalize_alias(&raw_alias)?;
+        let fields = ModelFields {
+            model: Some(item.model.clone()),
+            display_name: item.display_name.clone(),
+            max_context_size: item.max_context_size,
+            max_input_size: item.max_input_size,
+            max_output_size: item.max_output_size,
+            capabilities: item.capabilities.clone(),
+            support_efforts: item.support_efforts.clone(),
+            default_effort: item.default_effort.clone(),
+            off_effort: item.off_effort.clone(),
+            reasoning_key: item.reasoning_key.clone(),
+            adaptive_thinking: None,
+        };
+        apply_model_to_doc(&mut doc, Some(&pid), &alias, &fields)?;
+        aliases.push(alias);
+    }
+    write_config(home, &doc)?;
+
+    let mut out = serde_json::Map::new();
+    out.insert("saved".into(), serde_json::Value::from(aliases.len()));
+    out.insert(
+        "aliases".into(),
+        serde_json::Value::Array(
+            aliases.into_iter().map(serde_json::Value::String).collect(),
+        ),
+    );
+    out.insert("config".into(), config_view(home)?);
+    Ok(serde_json::Value::Object(out))
 }
 
 fn delete_model_impl(home: &Path, alias: &str) -> Result<serde_json::Value, String> {
@@ -2627,6 +2793,211 @@ fn normalize_url(v: Option<&str>) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Live provider model list (catalog.js fetchProviderRemoteModels)
+// ---------------------------------------------------------------------------
+
+/// Official endpoints used when a provider has no stored base_url
+/// (catalog.js DEFAULT_PROVIDER_BASE_URLS).
+fn default_provider_base_url(type_: &str) -> Option<&'static str> {
+    match type_ {
+        "openai" | "openai_responses" => Some("https://api.openai.com/v1"),
+        "anthropic" => Some("https://api.anthropic.com"),
+        "kimi" => Some("https://api.moonshot.ai/v1"),
+        _ => None,
+    }
+}
+
+/// Mirrors catalog.js `normalizeProviderKey`: same id whitelist as
+/// `normalize_id`, but one message for every rejection (including empty).
+fn normalize_provider_key(raw: &str) -> Result<String, String> {
+    let id = raw.trim().to_string();
+    let re = Regex::new(r"^[A-Za-z0-9_-]+$").unwrap();
+    if !re.is_match(&id) {
+        return Err("invalid_id: Provider id may only contain letters, digits, '-' and '_'".into());
+    }
+    Ok(id)
+}
+
+/// GET JSON with the same 15s budget as catalog.js `httpGetJson`. The error is
+/// a bare reason string; `fetch_provider_models_impl` wraps it so the
+/// `upstream_failed: Model list request failed: <reason>` contract survives.
+fn http_get_json(url: &str, headers: &[(&str, String)]) -> Result<serde_json::Value, String> {
+    let config = ureq::config::Config::builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        // Node's http.request never routes through a proxy; going direct here
+        // keeps the two shells aligned when HTTP_PROXY is set in the env.
+        .proxy(None)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        req = req.header(*k, v.as_str());
+    }
+    let mut resp = req.call().map_err(|e| e.to_string())?;
+    resp.body_mut()
+        .read_json::<serde_json::Value>()
+        .map_err(|e| e.to_string())
+}
+
+/// id → normalized catalog metadata across all providers of a catalog
+/// document; the first provider to define an id wins, mirroring
+/// catalog.js `catalogModelIndex`.
+fn catalog_model_index_from(data: &serde_json::Value) -> HashMap<String, serde_json::Value> {
+    let mut map: HashMap<String, serde_json::Value> = HashMap::new();
+    if let Some(providers) = data.get("providers").and_then(|v| v.as_array()) {
+        for p in providers {
+            for m in catalog_provider_models(p) {
+                if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                    map.entry(id.to_string()).or_insert(m);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Metadata index for enriching a live `/models` response. Built from the
+/// bundled snapshot so it works offline without a network round-trip.
+fn catalog_model_index() -> Result<HashMap<String, serde_json::Value>, String> {
+    let data = builtin_catalog_data()?;
+    Ok(catalog_model_index_from(&data))
+}
+
+/// Merge a `/models` payload with catalog metadata. Pure so the enrichment
+/// can be tested without a network round-trip. Keys with no metadata are left
+/// out of the object entirely — Node's JSON.stringify drops `undefined`, so
+/// inserting nulls would not be byte-compatible.
+fn remote_models_from_payload(
+    payload: &serde_json::Value,
+    provider_id: &str,
+    configured: &HashSet<String>,
+    index: &HashMap<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    const META_FIELDS: [(&str, &str); 8] = [
+        ("name", "displayName"),
+        ("context", "context"),
+        ("maxInputSize", "maxInputSize"),
+        ("maxOutputSize", "maxOutputSize"),
+        ("capabilities", "capabilities"),
+        ("reasoningKey", "reasoningKey"),
+        ("supportEfforts", "supportEfforts"),
+        ("offEffort", "offEffort"),
+    ];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut models: Vec<serde_json::Value> = Vec::new();
+    if let Some(items) = payload.get("data").and_then(|v| v.as_array()) {
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
+            }
+            let alias = format!("{}/{}", provider_id, id);
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), serde_json::Value::String(id.to_string()));
+            obj.insert("alias".into(), serde_json::Value::String(alias.clone()));
+            obj.insert(
+                "configured".into(),
+                serde_json::Value::Bool(configured.contains(&alias)),
+            );
+            if let Some(meta) = index.get(id) {
+                for (src, dst) in META_FIELDS {
+                    if let Some(v) = meta.get(src) {
+                        obj.insert(dst.into(), v.clone());
+                    }
+                }
+            }
+            models.push(serde_json::Value::Object(obj));
+        }
+    }
+    models.sort_by(|a, b| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")));
+    models
+}
+
+fn fetch_provider_models_impl(
+    home: &Path,
+    provider_id: &str,
+) -> Result<serde_json::Value, String> {
+    let pid = normalize_provider_key(provider_id)?;
+    let doc = read_config(home)?;
+    let provider = doc
+        .get("providers")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get(&pid))
+        .and_then(|v| v.as_table());
+    let Some(provider) = provider else {
+        return Err(format!("not_found: Provider \"{}\" is not configured", pid));
+    };
+    let type_ = provider
+        .get("type")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "openai".to_string());
+    let base_url = normalize_url(provider.get("base_url").and_then(|v| v.as_str()))
+        .or_else(|| default_provider_base_url(&type_).map(|s| s.to_string()));
+    let Some(base_url) = base_url else {
+        return Err(format!(
+            "invalid_value: Provider \"{}\" needs a base_url to list models for type \"{}\"",
+            pid, type_
+        ));
+    };
+    let api_key = provider
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if api_key.is_empty() {
+        return Err(format!(
+            "invalid_value: Provider \"{}\" has no api_key to authenticate with",
+            pid
+        ));
+    }
+
+    let root = base_url.trim_end_matches('/');
+    let (endpoint, headers) = match type_.as_str() {
+        "anthropic" => (
+            format!("{}/v1/models", root),
+            vec![
+                ("x-api-key", api_key.to_string()),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ],
+        ),
+        "openai" | "openai_responses" | "kimi" => (
+            format!("{}/models", root),
+            vec![("authorization", format!("Bearer {}", api_key))],
+        ),
+        _ => {
+            return Err(format!(
+                "invalid_value: Provider type \"{}\" does not expose a model list",
+                type_
+            ))
+        }
+    };
+
+    let payload = http_get_json(&endpoint, &headers)
+        .map_err(|e| format!("upstream_failed: Model list request failed: {}", e))?;
+
+    let mut configured: HashSet<String> = HashSet::new();
+    if let Some(models) = doc.get("models").and_then(|v| v.as_table()) {
+        configured.extend(models.keys().cloned());
+    }
+    let index = catalog_model_index()?;
+    let models = remote_models_from_payload(&payload, &pid, &configured, &index);
+
+    let mut out = serde_json::Map::new();
+    out.insert("provider".into(), serde_json::Value::String(pid));
+    out.insert("type".into(), serde_json::Value::String(type_));
+    out.insert("base_url".into(), serde_json::Value::String(base_url));
+    out.insert("count".into(), serde_json::Value::from(models.len()));
+    out.insert("models".into(), serde_json::Value::Array(models));
+    Ok(serde_json::Value::Object(out))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_catalog_impl(
     home: &Path,
@@ -2946,6 +3317,34 @@ fn import_catalog(
     )
 }
 
+#[tauri::command]
+fn reveal_provider_api_key(
+    home_override: Option<String>,
+    provider_id: String,
+) -> Result<serde_json::Value, String> {
+    let home = resolve_kimi_home(home_override);
+    reveal_provider_api_key_impl(&home, &provider_id)
+}
+
+#[tauri::command]
+fn fetch_provider_models(
+    home_override: Option<String>,
+    provider_id: String,
+) -> Result<serde_json::Value, String> {
+    let home = resolve_kimi_home(home_override);
+    fetch_provider_models_impl(&home, &provider_id)
+}
+
+#[tauri::command]
+fn save_models_bulk(
+    home_override: Option<String>,
+    provider_id: String,
+    models: Vec<BulkModelItem>,
+) -> Result<serde_json::Value, String> {
+    let home = resolve_kimi_home(home_override);
+    save_models_bulk_impl(&home, &provider_id, &models)
+}
+
 // ---------------------------------------------------------------------------
 // Run
 // ---------------------------------------------------------------------------
@@ -2972,6 +3371,9 @@ pub fn run() {
             set_secondary_model,
             get_catalog,
             import_catalog,
+            reveal_provider_api_key,
+            fetch_provider_models,
+            save_models_bulk,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -3357,5 +3759,409 @@ mod tests {
         let (source, _, _) = catalog_fallback(Some(&corrupt)).unwrap();
         assert_eq!(source, "builtin", "corrupt cache must not break catalog");
         let _ = fs::remove_file(&corrupt);
+    }
+
+    fn bulk_item(model: &str) -> BulkModelItem {
+        BulkModelItem {
+            model: model.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reveal_provider_api_key_returns_secret_only_when_stored() {
+        let home = mk_config_home("reveal");
+        save_provider_impl(&home, "openai", Some("openai"), Some("sk-live-123"), None, None).unwrap();
+        save_provider_impl(&home, "nokey", Some("openai"), None, None, None).unwrap();
+
+        let out = reveal_provider_api_key_impl(&home, "openai").unwrap();
+        assert_eq!(out["id"].as_str(), Some("openai"));
+        assert_eq!(out["api_key"].as_str(), Some("sk-live-123"));
+
+        let view = config_view(&home).unwrap();
+        assert!(
+            !view.to_string().contains("sk-live-123"),
+            "config view must keep masking api_key"
+        );
+
+        let err = reveal_provider_api_key_impl(&home, "nokey").unwrap_err();
+        assert_eq!(err, "not_found: Provider \"nokey\" has no stored api_key");
+
+        let err = reveal_provider_api_key_impl(&home, "ghost").unwrap_err();
+        assert_eq!(err, "not_found: Provider \"ghost\" does not exist");
+
+        let err = reveal_provider_api_key_impl(&home, "bad id!").unwrap_err();
+        assert!(err.starts_with("invalid_id"), "id whitelist enforced: {}", err);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn save_models_bulk_writes_every_alias_in_one_pass() {
+        let home = mk_config_home("bulk");
+        save_provider_impl(&home, "my-prov", Some("openai"), Some("sk-x"), None, None).unwrap();
+
+        let models = vec![
+            BulkModelItem {
+                model: "gpt-4o".into(),
+                display_name: Some("GPT-4o".into()),
+                max_context_size: Some(128_000),
+                capabilities: Some(vec!["tool_use".into()]),
+                ..Default::default()
+            },
+            BulkModelItem {
+                model: "gpt-4o-mini".into(),
+                alias: Some("my-prov/mini".into()),
+                max_context_size: Some(64_000),
+                max_output_size: Some(16_384),
+                support_efforts: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            },
+        ];
+        let out = save_models_bulk_impl(&home, "my-prov", &models).unwrap();
+        assert_eq!(out["saved"].as_u64(), Some(2));
+        let aliases: Vec<&str> = out["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(aliases, vec!["my-prov/gpt-4o", "my-prov/mini"], "aliases keep input order");
+        assert_eq!(out["config"]["providers"][0]["models"].as_array().unwrap().len(), 2);
+
+        let view = config_view(&home).unwrap();
+        let rows = view["models"].as_array().unwrap();
+        let gpt = rows
+            .iter()
+            .find(|m| m["alias"].as_str() == Some("my-prov/gpt-4o"))
+            .expect("gpt-4o saved");
+        assert_eq!(gpt["provider"].as_str(), Some("my-prov"));
+        assert_eq!(gpt["model"].as_str(), Some("gpt-4o"));
+        assert_eq!(gpt["display_name"].as_str(), Some("GPT-4o"));
+        assert_eq!(gpt["max_context_size"].as_i64(), Some(128_000));
+        assert_eq!(gpt["capabilities"][0].as_str(), Some("tool_use"));
+        let mini = rows
+            .iter()
+            .find(|m| m["alias"].as_str() == Some("my-prov/mini"))
+            .expect("mini saved");
+        assert_eq!(mini["provider"].as_str(), Some("my-prov"));
+        assert_eq!(mini["max_output_size"].as_i64(), Some(16_384));
+        assert_eq!(mini["support_efforts"][1].as_str(), Some("high"));
+
+        // The backup still holds the pre-bulk state, so the batch went to disk
+        // in a single write (a per-item save would have backed up model 1).
+        let backup =
+            fs::read_to_string(format!("{}.kcd-bak", config_file(&home).display())).unwrap();
+        assert!(
+            !backup.contains("gpt-4o"),
+            "bulk save must write once, backup leaked a model: {}",
+            backup
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn save_models_bulk_validates_before_writing() {
+        let home = mk_config_home("bulkerr");
+
+        let err = save_models_bulk_impl(&home, "prov", &[]).unwrap_err();
+        assert_eq!(err, "invalid_value: models must be a non-empty array");
+
+        let err = save_models_bulk_impl(&home, "prov", &[bulk_item("m1")]).unwrap_err();
+        assert_eq!(err, "not_found: Provider \"prov\" does not exist");
+        assert!(!config_file(&home).exists(), "failed bulk save must not create config.toml");
+
+        save_provider_impl(&home, "prov", Some("openai"), None, None, None).unwrap();
+        let err = save_models_bulk_impl(&home, "prov", &[bulk_item("m1")]).unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_value: Model \"prov/m1\" must define a positive max_context_size"
+        );
+
+        let err = save_models_bulk_impl(&home, "bad id!", &[bulk_item("m1")]).unwrap_err();
+        assert!(err.starts_with("invalid_id"), "id whitelist enforced: {}", err);
+
+        // a failing later item aborts the whole batch without a partial write
+        let models = vec![
+            BulkModelItem {
+                model: "m1".into(),
+                max_context_size: Some(1_000),
+                ..Default::default()
+            },
+            bulk_item("m2"),
+        ];
+        let err = save_models_bulk_impl(&home, "prov", &models).unwrap_err();
+        assert!(err.contains("max_context_size"), "{}", err);
+        let cfg = fs::read_to_string(config_file(&home)).unwrap();
+        assert!(
+            !cfg.contains("prov/m1"),
+            "no partial write when a later item fails: {}",
+            cfg
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn fetch_provider_models_rejects_before_the_network() {
+        let home = mk_config_home("fetchmodels");
+
+        let err = fetch_provider_models_impl(&home, "ghost").unwrap_err();
+        assert_eq!(err, "not_found: Provider \"ghost\" is not configured");
+        let err = fetch_provider_models_impl(&home, "").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_id: Provider id may only contain letters, digits, '-' and '_'"
+        );
+        let err = fetch_provider_models_impl(&home, "bad id!").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_id: Provider id may only contain letters, digits, '-' and '_'"
+        );
+
+        // no base_url and no default for the type
+        save_provider_impl(&home, "weird", Some("google-genai"), None, None, None).unwrap();
+        let err = fetch_provider_models_impl(&home, "weird").unwrap_err();
+        assert!(err.contains("needs a base_url"), "{}", err);
+
+        // base_url present but no api_key
+        save_provider_impl(&home, "weird", None, None, Some("https://example.invalid/v1"), None)
+            .unwrap();
+        let err = fetch_provider_models_impl(&home, "weird").unwrap_err();
+        assert!(err.contains("has no api_key"), "{}", err);
+
+        // key present but the type has no model-list endpoint
+        save_provider_impl(&home, "weird", None, Some("k"), None, None).unwrap();
+        let err = fetch_provider_models_impl(&home, "weird").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_value: Provider type \"google-genai\" does not expose a model list"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Minimal loopback HTTP stub for the provider model-list call: answers the
+    /// first request with `body` and reports the raw request head back.
+    fn serve_models_once(body: serde_json::Value) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .ok();
+            let mut head = String::new();
+            loop {
+                let mut buf = [0u8; 4096];
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => head.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    Err(_) => break,
+                }
+                if head.contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let payload = body.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = tx.send(head);
+        });
+        (port, rx)
+    }
+
+    #[test]
+    fn fetch_provider_models_hits_the_wire_and_enriches_the_response() {
+        let home = mk_config_home("fetchwire");
+        let (port, rx) = serve_models_once(serde_json::json!({
+            "data": [
+                { "id": "kimi-k3" },
+                { "id": "never-heard-of-it" },
+                { "id": "kimi-k3" }
+            ]
+        }));
+        fs::write(
+            config_file(&home),
+            format!(
+                "[providers.demo]\ntype = \"openai\"\nbase_url = \"http://127.0.0.1:{}\"\napi_key = \"sk-test\"\n",
+                port
+            ),
+        )
+        .unwrap();
+
+        let out = fetch_provider_models_impl(&home, "demo").unwrap();
+        assert_eq!(out["provider"].as_str(), Some("demo"));
+        assert_eq!(out["type"].as_str(), Some("openai"));
+        assert_eq!(out["base_url"].as_str(), Some(format!("http://127.0.0.1:{}", port).as_str()));
+        assert_eq!(out["count"].as_u64(), Some(2), "duplicate ids collapse");
+        let known = &out["models"][0];
+        assert_eq!(known["id"].as_str(), Some("kimi-k3"));
+        assert_eq!(known["alias"].as_str(), Some("demo/kimi-k3"));
+        assert_eq!(known["configured"].as_bool(), Some(false));
+        assert!(
+            known["context"].as_i64().unwrap_or(0) > 0,
+            "catalog metadata merged: {}",
+            known
+        );
+        let unknown = &out["models"][1];
+        assert_eq!(unknown["id"].as_str(), Some("never-heard-of-it"));
+        assert!(unknown.get("context").is_none(), "unknown id stays bare: {}", unknown);
+
+        let head = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("stub saw the request");
+        assert!(head.starts_with("GET /models "), "OpenAI path used: {}", head);
+        assert!(
+            head.to_lowercase().contains("authorization: bearer sk-test"),
+            "bearer header sent: {}",
+            head
+        );
+
+        // Anthropic wire: {root}/v1/models with x-api-key, not a bearer token.
+        let (port2, rx2) = serve_models_once(serde_json::json!({ "data": [{ "id": "claude-x" }] }));
+        fs::write(
+            config_file(&home),
+            format!(
+                "[providers.ant]\ntype = \"anthropic\"\nbase_url = \"http://127.0.0.1:{}\"\napi_key = \"sk-ant\"\n",
+                port2
+            ),
+        )
+        .unwrap();
+        let out2 = fetch_provider_models_impl(&home, "ant").unwrap();
+        assert_eq!(out2["type"].as_str(), Some("anthropic"));
+        assert_eq!(out2["count"].as_u64(), Some(1));
+        let head2 = rx2
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("stub saw the anthropic request");
+        assert!(head2.starts_with("GET /v1/models "), "Anthropic path used: {}", head2);
+        assert!(
+            head2.to_lowercase().contains("x-api-key: sk-ant"),
+            "x-api-key header sent: {}",
+            head2
+        );
+        assert!(
+            head2.to_lowercase().contains("anthropic-version: 2023-06-01"),
+            "anthropic-version sent: {}",
+            head2
+        );
+
+        // A dead endpoint must surface the upstream_failed contract.
+        let dead_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        fs::write(
+            config_file(&home),
+            format!(
+                "[providers.dead]\ntype = \"openai\"\nbase_url = \"http://127.0.0.1:{}\"\napi_key = \"sk-x\"\n",
+                dead_port
+            ),
+        )
+        .unwrap();
+        let err = fetch_provider_models_impl(&home, "dead").unwrap_err();
+        assert!(
+            err.starts_with("upstream_failed: Model list request failed: "),
+            "upstream contract: {}",
+            err
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn catalog_model_index_indexes_builtin_snapshot_metadata() {
+        let index = catalog_model_index().unwrap();
+        let k3 = index.get("kimi-k3").expect("kimi-k3 is in the bundled snapshot");
+        assert!(k3["context"].as_i64().unwrap_or(0) > 0, "context indexed: {}", k3);
+        assert!(
+            k3["supportEfforts"]
+                .as_array()
+                .map(|a| a.iter().any(|v| v.as_str() == Some("high")))
+                .unwrap_or(false),
+            "effort tiers indexed: {}",
+            k3
+        );
+        assert!(
+            k3["capabilities"]
+                .as_array()
+                .map(|c| c.iter().any(|v| v.as_str() == Some("tool_use")))
+                .unwrap_or(false),
+            "capabilities indexed: {}",
+            k3
+        );
+
+        // Enrichment end-to-end (index → payload merge) without any network.
+        let models = remote_models_from_payload(
+            &serde_json::json!({ "data": [{ "id": "kimi-k3" }] }),
+            "prov",
+            &HashSet::new(),
+            &index,
+        );
+        assert_eq!(models.len(), 1);
+        assert!(models[0]["context"].as_i64().unwrap_or(0) > 0, "metadata merged: {}", models[0]);
+        assert!(models[0]["supportEfforts"].is_array(), "efforts merged: {}", models[0]);
+    }
+
+    #[test]
+    fn remote_models_from_payload_dedupes_sorts_and_maps_metadata() {
+        let payload = serde_json::json!({
+            "data": [
+                { "id": "b-model" },
+                { "id": "a-model" },
+                { "id": " a-model " },
+                { "id": "" },
+                { "id": 42 },
+                { "nope": true }
+            ]
+        });
+        let mut index: HashMap<String, serde_json::Value> = HashMap::new();
+        index.insert(
+            "a-model".to_string(),
+            serde_json::json!({
+                "id": "a-model",
+                "name": "A Model",
+                "context": 1000,
+                "supportEfforts": ["low", "high"],
+                "offEffort": "none"
+            }),
+        );
+        let mut configured: HashSet<String> = HashSet::new();
+        configured.insert("prov/a-model".to_string());
+
+        let models = remote_models_from_payload(&payload, "prov", &configured, &index);
+        let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["a-model", "b-model"], "trimmed + deduped + ascending");
+
+        assert_eq!(models[0]["alias"].as_str(), Some("prov/a-model"));
+        assert_eq!(models[0]["configured"].as_bool(), Some(true));
+        assert_eq!(models[0]["displayName"].as_str(), Some("A Model"));
+        assert_eq!(models[0]["context"].as_i64(), Some(1000));
+        assert_eq!(models[0]["supportEfforts"][0].as_str(), Some("low"));
+        assert_eq!(models[0]["offEffort"].as_str(), Some("none"));
+
+        assert_eq!(models[1]["alias"].as_str(), Some("prov/b-model"));
+        assert_eq!(models[1]["configured"].as_bool(), Some(false));
+        for key in [
+            "displayName",
+            "context",
+            "maxInputSize",
+            "maxOutputSize",
+            "capabilities",
+            "reasoningKey",
+            "supportEfforts",
+            "offEffort",
+        ] {
+            assert!(
+                models[1].get(key).is_none(),
+                "unmatched id must omit {}: {}",
+                key,
+                models[1]
+            );
+        }
     }
 }

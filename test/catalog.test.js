@@ -3,6 +3,7 @@
 const { describe, it, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
+const http = require("http");
 const os = require("os");
 const path = require("path");
 const {
@@ -14,6 +15,7 @@ const {
   catalogProviderModels,
   catalogProviderType,
   importCatalogProvider,
+  fetchProviderRemoteModels,
 } = require("../src/catalog");
 
 const SAMPLE_CATALOG = {
@@ -237,5 +239,55 @@ describe("catalog", () => {
     const disk = readDiskCache(cacheFile);
     assert.equal(disk.fetchedAt, 1700000000000);
     assert.deepEqual(disk.providers, []);
+  });
+
+  it("fetches provider remote models with catalog enrichment", async () => {
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "kimi-k3" }, { id: "never-heard-of-it" }] }));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const home = path.join(tmp, "remote-home");
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(
+      path.join(home, "config.toml"),
+      `[providers.demo]
+type = "openai"
+base_url = "https://api.demo/v1"
+api_key = "sk-test"
+`,
+      "utf8"
+    );
+    try {
+      const result = await fetchProviderRemoteModels(home, "demo", {
+        url: `http://127.0.0.1:${port}/models`,
+      });
+      assert.equal(result.provider, "demo");
+      assert.equal(result.count, 2);
+      const known = result.models.find((m) => m.id === "kimi-k3");
+      assert.ok(known, "catalog-known id present");
+      assert.equal(known.configured, false);
+      assert.ok(known.context > 0, "catalog metadata merged into remote entry");
+      assert.deepEqual(known.supportEfforts, ["low", "high", "max"]);
+      const unknown = result.models.find((m) => m.id === "never-heard-of-it");
+      assert.equal(unknown.context, undefined, "unknown id stays bare");
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects remote model fetch without api_key or provider", async () => {
+    const home = path.join(tmp, "remote-bare");
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "config.toml"), `[providers.bare]\ntype = "openai"\n`, "utf8");
+    await assert.rejects(
+      () => fetchProviderRemoteModels(home, "bare"),
+      (e) => e.code === "invalid_value"
+    );
+    await assert.rejects(
+      () => fetchProviderRemoteModels(home, "ghost"),
+      (e) => e.code === "not_found"
+    );
   });
 });

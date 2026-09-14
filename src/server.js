@@ -24,7 +24,9 @@ const {
   getConfigView,
   saveProvider,
   deleteProvider,
+  revealProviderApiKey,
   saveModel,
+  saveModelsBulk,
   deleteModel,
   setDefaultModel,
   setSecondaryModel,
@@ -33,6 +35,7 @@ const {
   fetchCatalogOrBuiltIn,
   catalogProviderModels,
   importCatalogProvider,
+  fetchProviderRemoteModels,
 } = require("./catalog");
 
 // Prefer Vite build output; fall back to legacy public/ for plain static.
@@ -156,6 +159,7 @@ function mapConfigError(err) {
   const code = err && err.code;
   if (code === "not_found") return 404;
   if (code === "no_models") return 422;
+  if (code === "upstream_failed") return 502;
   if (code === "invalid_toml" || code === "read_failed" || code === "write_failed" || code === "catalog_missing") {
     return 500;
   }
@@ -421,6 +425,29 @@ async function handleApi(req, res, url, cliHome) {
       const body = await readBody(req);
       const providerId = decodeURIComponent(providerModels[1]);
       return saveModel(home, { ...body, providerId });
+    });
+  }
+
+  // Reveal one provider's stored api_key on explicit request (eye toggle).
+  // Deliberately narrow: single provider, never part of the list view.
+  const providerKey = url.pathname.match(/^\/api\/config\/providers\/([^/]+)\/api-key$/);
+  if (providerKey && req.method === "GET") {
+    return runConfig(res, () => revealProviderApiKey(home, decodeURIComponent(providerKey[1])));
+  }
+
+  // Live model list from the provider's own API, enriched with catalog metadata.
+  const remoteModels = url.pathname.match(/^\/api\/config\/providers\/([^/]+)\/remote-models$/);
+  if (remoteModels && req.method === "GET") {
+    return runConfig(res, () => fetchProviderRemoteModels(home, decodeURIComponent(remoteModels[1])));
+  }
+
+  // Bulk model save (one atomic write) for the fetch-models dialog.
+  const bulkModels = url.pathname.match(/^\/api\/config\/providers\/([^/]+)\/models\/bulk$/);
+  if (bulkModels && req.method === "POST") {
+    return runConfig(res, async () => {
+      const body = await readBody(req);
+      const providerId = decodeURIComponent(bulkModels[1]);
+      return saveModelsBulk(home, providerId, body.models);
     });
   }
 

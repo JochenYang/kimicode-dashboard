@@ -11,7 +11,9 @@ const {
   getConfigView,
   saveProvider,
   deleteProvider,
+  revealProviderApiKey,
   saveModel,
+  saveModelsBulk,
   deleteModel,
   setDefaultModel,
   setSecondaryModel,
@@ -218,5 +220,52 @@ describe("config-store", () => {
   it("saveProvider on a new provider requires a type", () => {
     writeToml(BASE_TOML);
     assert.throws(() => saveProvider(tmp, { id: "noless" }), (e) => e.code === "invalid_type");
+  });
+
+  it("reveals one provider api_key only on explicit request", () => {
+    writeToml(BASE_TOML);
+    const revealed = revealProviderApiKey(tmp, "kimi");
+    assert.equal(revealed.id, "kimi");
+    assert.equal(revealed.api_key, "sk-secret-kimi");
+    // The list view must keep masking: reveal never leaks into getConfigView.
+    const view = getConfigView(tmp);
+    assert.equal(view.providers.find((p) => p.id === "kimi").api_key, undefined);
+  });
+
+  it("revealing a provider without a stored key fails with not_found", () => {
+    writeToml(BASE_TOML);
+    saveProvider(tmp, { id: "nokey", type: "openai" });
+    assert.throws(() => revealProviderApiKey(tmp, "nokey"), (e) => e.code === "not_found");
+    assert.throws(() => revealProviderApiKey(tmp, "ghost"), (e) => e.code === "not_found");
+  });
+
+  it("bulk model save writes every alias in one atomic write", () => {
+    writeToml(BASE_TOML);
+    const result = saveModelsBulk(tmp, "kimi", [
+      { model: "kimi-k3-max", maxContextSize: 1048576 },
+      {
+        model: "kimi-k2.7",
+        maxContextSize: 262144,
+        capabilities: ["thinking", "tool_use"],
+        supportEfforts: ["low", "high"],
+        defaultEffort: "high",
+      },
+    ]);
+    assert.equal(result.saved, 2);
+    assert.deepEqual(result.aliases, ["kimi/kimi-k3-max", "kimi/kimi-k2.7"]);
+    const doc = loadConfig(tmp);
+    assert.equal(doc.models["kimi/kimi-k3-max"].max_context_size, 1048576);
+    assert.equal(doc.models["kimi/kimi-k3-max"].provider, "kimi");
+    assert.deepEqual(doc.models["kimi/kimi-k2.7"].support_efforts, ["low", "high"]);
+    assert.equal(doc.models["kimi/kimi-k2.7"].default_effort, "high");
+  });
+
+  it("bulk model save rejects an unknown provider and empty lists", () => {
+    writeToml(BASE_TOML);
+    assert.throws(
+      () => saveModelsBulk(tmp, "ghost", [{ model: "m", maxContextSize: 1000 }]),
+      (e) => e.code === "not_found"
+    );
+    assert.throws(() => saveModelsBulk(tmp, "kimi", []), (e) => e.code === "invalid_value");
   });
 });

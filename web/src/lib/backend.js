@@ -273,6 +273,48 @@ export async function importCatalog(home, body) {
 }
 
 /**
+ * Reveal one provider's stored api_key (explicit request only — the list
+ * view keeps masking it). Returns { id, api_key }.
+ */
+export async function revealProviderApiKey(home, providerId) {
+  const invoke = await getInvoke();
+  if (invoke) return invoke("reveal_provider_api_key", { homeOverride: home || null, providerId });
+  const qs = withHome({}, home);
+  return httpJson(
+    `/api/config/providers/${encodeURIComponent(providerId)}/api-key?${qs.toString()}`
+  );
+}
+
+/**
+ * Fetch the provider's live model list from its own API, enriched with
+ * catalog metadata. Returns { provider, type, base_url, count, models }.
+ */
+export async function fetchProviderRemoteModels(home, providerId) {
+  const invoke = await getInvoke();
+  if (invoke) return invoke("fetch_provider_models", { homeOverride: home || null, providerId });
+  const qs = withHome({}, home);
+  return httpJson(
+    `/api/config/providers/${encodeURIComponent(providerId)}/remote-models?${qs.toString()}`
+  );
+}
+
+/**
+ * Bulk-save several model aliases under one provider in a single atomic
+ * write. Returns { saved, aliases, config }.
+ */
+export async function saveModelsBulk(home, providerId, models) {
+  const invoke = await getInvoke();
+  if (invoke) {
+    return invoke("save_models_bulk", { homeOverride: home || null, providerId, models });
+  }
+  return httpJson(`/api/config/providers/${encodeURIComponent(providerId)}/models/bulk`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ models }),
+  });
+}
+
+/**
  * Open an external URL. Tauri shell (shell:allow-open) opens the system
  * browser; the web build falls back to a new tab.
  */

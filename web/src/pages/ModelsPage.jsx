@@ -1,11 +1,17 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
   KeyRound,
   Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -29,7 +35,9 @@ import {
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -40,8 +48,11 @@ import {
   deleteProvider,
   fetchCatalog,
   fetchConfig,
+  fetchProviderRemoteModels,
   importCatalog,
+  revealProviderApiKey,
   saveModel,
+  saveModelsBulk,
   saveProvider,
   setDefaultModel,
   setSecondaryModel,
@@ -130,7 +141,7 @@ function parseCaps(raw) {
 // Add / edit provider dialog (catalog import or manual entry)
 // ---------------------------------------------------------------------------
 
-function ProviderDialog({ t, open, mode, row, catalog, catalogLoading, onRetryCatalog, onClose, onSaved }) {
+function ProviderDialog({ t, home, open, mode, row, catalog, catalogLoading, onRetryCatalog, onClose, onSaved }) {
   const isEdit = mode === "edit";
   const [source, setSource] = useState("catalog");
   const [catId, setCatId] = useState("");
@@ -141,6 +152,13 @@ function ProviderDialog({ t, open, mode, row, catalog, catalogLoading, onRetryCa
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
+  // Key editing model: `showKey` toggles the eye; `clearKey` marks an explicit
+  // deletion. Empty input without `clearKey` means "keep the stored key" on
+  // edit — never send an empty string, which the store treats as a delete.
+  const [showKey, setShowKey] = useState(false);
+  const [clearKey, setClearKey] = useState(false);
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
 
@@ -155,9 +173,48 @@ function ProviderDialog({ t, open, mode, row, catalog, catalogLoading, onRetryCa
     setApiKey("");
     setBaseUrl(isEdit ? row.base_url || "" : "");
     setDefaultModel(isEdit ? row.default_model || "" : "");
+    setShowKey(false);
+    setClearKey(false);
+    setKeyBusy(false);
+    setCopied(false);
     setBusy(false);
     setErr(null);
   }, [open, isEdit, row]);
+
+  const hasStoredKey = Boolean(isEdit && row?.has_api_key) && !clearKey;
+
+  /** First eye click pulls the stored key on demand; later ones just toggle. */
+  async function toggleReveal() {
+    if (showKey) {
+      setShowKey(false);
+      return;
+    }
+    if (hasStoredKey && apiKey === "") {
+      setKeyBusy(true);
+      setErr(null);
+      try {
+        const data = await revealProviderApiKey(home, row.id);
+        setApiKey(data.api_key || "");
+      } catch (e) {
+        setErr(e.message || String(e));
+        setKeyBusy(false);
+        return;
+      }
+      setKeyBusy(false);
+    }
+    setShowKey(true);
+  }
+
+  async function copyKey() {
+    if (apiKey === "") return;
+    try {
+      await navigator.clipboard.writeText(apiKey);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (e) {
+      setErr(e.message || String(e));
+    }
+  }
 
   const catProvider = catalog?.providers?.find((p) => p.id === catId);
 
@@ -177,17 +234,17 @@ function ProviderDialog({ t, open, mode, row, catalog, catalogLoading, onRetryCa
           catProvider?.name
         );
       } else {
-        await onSaved(
-          "saveProvider",
-          {
-            id: isEdit ? row.id : id,
-            type,
-            apiKey,
-            baseUrl,
-            ...(isEdit ? { defaultModel } : {}),
-          },
-          isEdit ? row.id : id
-        );
+        // Only send apiKey when it carries intent: a value to store, or an
+        // explicit clear. An untouched empty field must never wipe the key.
+        const body = {
+          id: isEdit ? row.id : id,
+          type,
+          baseUrl,
+          ...(isEdit ? { defaultModel } : {}),
+        };
+        if (apiKey !== "") body.apiKey = apiKey;
+        else if (clearKey) body.apiKey = "";
+        await onSaved("saveProvider", body, isEdit ? row.id : id);
       }
     } catch (e) {
       setErr(e.message || String(e));
@@ -360,13 +417,71 @@ function ProviderDialog({ t, open, mode, row, catalog, catalogLoading, onRetryCa
                 </Select>
               </Field>
               <Field label={t("apiKeyOptional")}>
-                <Input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  autoComplete="off"
-                  placeholder={row?.has_api_key ? "••••••••" : "sk-…"}
-                />
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    type={showKey ? "text" : "password"}
+                    value={apiKey}
+                    onChange={(e) => {
+                      setApiKey(e.target.value);
+                      if (e.target.value !== "") setClearKey(false);
+                    }}
+                    autoComplete="off"
+                    className="font-mono"
+                    placeholder={hasStoredKey ? "••••••••" : "sk-…"}
+                  />
+                  {isEdit && row?.has_api_key ? (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className="h-9 w-9 shrink-0"
+                      onClick={toggleReveal}
+                      disabled={keyBusy}
+                      title={showKey ? t("hideApiKey") : t("revealApiKey")}
+                      aria-label={showKey ? t("hideApiKey") : t("revealApiKey")}
+                    >
+                      {keyBusy ? (
+                        <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+                      ) : showKey ? (
+                        <EyeOff className="h-4 w-4" aria-hidden />
+                      ) : (
+                        <Eye className="h-4 w-4" aria-hidden />
+                      )}
+                    </Button>
+                  ) : null}
+                  {apiKey !== "" ? (
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className="h-9 w-9 shrink-0"
+                      onClick={copyKey}
+                      title={t("copyApiKey")}
+                      aria-label={t("copyApiKey")}
+                    >
+                      {copied ? (
+                        <Check className="h-4 w-4 text-emerald-300" aria-hidden />
+                      ) : (
+                        <Copy className="h-4 w-4" aria-hidden />
+                      )}
+                    </Button>
+                  ) : null}
+                  {isEdit && row?.has_api_key && !clearKey ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-9 shrink-0 px-2 text-xs text-red-300 hover:text-red-200"
+                      onClick={() => {
+                        setClearKey(true);
+                        setApiKey("");
+                        setShowKey(false);
+                      }}
+                    >
+                      {t("clearApiKey")}
+                    </Button>
+                  ) : null}
+                </div>
               </Field>
               <Field label={t("baseUrl")} hint={t("baseUrlPlaceholder")}>
                 <Input
@@ -685,6 +800,241 @@ function ModelDialog({ t, open, providerId, row, onClose, onSaved }) {
 }
 
 // ---------------------------------------------------------------------------
+// Fetch-models dialog: pull the provider's live list, tick what you want
+// ---------------------------------------------------------------------------
+
+/** Context size assumed when the catalog has no entry for a model id. */
+const FALLBACK_CONTEXT = 128000;
+
+function RemoteModelsDialog({ t, home, open, provider, onClose, onImported }) {
+  const [loading, setLoading] = useState(false);
+  const [list, setList] = useState([]);
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(() => new Set());
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+
+  useEffect(() => {
+    if (!open || !provider) return;
+    let cancelled = false;
+    setLoading(true);
+    setErr(null);
+    setList([]);
+    setQuery("");
+    setSelected(new Set());
+    setBusy(false);
+    fetchProviderRemoteModels(home, provider.id)
+      .then((data) => {
+        if (cancelled) return;
+        setList(Array.isArray(data.models) ? data.models : []);
+        setLoading(false);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setErr(e.message || String(e));
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, provider, home]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (q === "") return list;
+    return list.filter((m) => {
+      const hay = `${m.id} ${m.displayName || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [list, query]);
+
+  const addable = filtered.filter((m) => !m.configured);
+  const selectableCount = addable.length;
+
+  function toggle(id) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAll() {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const allSelected = selectableCount > 0 && addable.every((m) => next.has(m.id));
+      for (const m of addable) {
+        if (allSelected) next.delete(m.id);
+        else next.add(m.id);
+      }
+      return next;
+    });
+  }
+
+  async function submit() {
+    const chosen = list.filter((m) => selected.has(m.id) && !m.configured);
+    if (chosen.length === 0) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const payload = chosen.map((m) => ({
+        model: m.id,
+        displayName: m.displayName,
+        maxContextSize: m.context || FALLBACK_CONTEXT,
+        maxInputSize: m.maxInputSize,
+        maxOutputSize: m.maxOutputSize,
+        capabilities: m.capabilities,
+        supportEfforts: m.supportEfforts,
+        offEffort: m.offEffort,
+        reasoningKey: m.reasoningKey,
+      }));
+      const result = await saveModelsBulk(home, provider.id, payload);
+      await onImported(result);
+    } catch (e) {
+      setErr(e.message || String(e));
+      setBusy(false);
+    }
+  }
+
+  const allSelected =
+    selectableCount > 0 && addable.every((m) => selected.has(m.id));
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && !busy && onClose()}>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>
+            {fill(t("fetchModelsTitle"), { id: provider?.id || "" })}
+          </DialogTitle>
+          <DialogDescription>{t("fetchModelsHint")}</DialogDescription>
+        </DialogHeader>
+
+        {loading ? (
+          <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+            {t("fetching")}
+          </div>
+        ) : (
+          <>
+            <div className="relative">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden
+              />
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t("searchModels")}
+                className="pl-9"
+                aria-label={t("searchModels")}
+              />
+            </div>
+            {list.length === 0 ? (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                {t("noRemoteModels")}
+              </p>
+            ) : filtered.length === 0 ? (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                {t("noSearchResults")}
+              </p>
+            ) : (
+              <>
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>
+                    {list.length} · {t("alreadyConfigured")}:{" "}
+                    {list.filter((m) => m.configured).length}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2 text-xs"
+                    onClick={toggleAll}
+                    disabled={selectableCount === 0}
+                  >
+                    {allSelected ? t("deselectAll") : t("selectAll")}
+                  </Button>
+                </div>
+                <div className="max-h-80 divide-y divide-border/50 overflow-y-auto rounded-md border border-border/60 bg-secondary/20 thin-scroll">
+                  {filtered.map((m) => {
+                    const isChecked = selected.has(m.id);
+                    return (
+                      <label
+                        key={m.id}
+                        className={cn(
+                          "flex cursor-pointer items-center gap-3 px-3 py-2",
+                          m.configured && "cursor-default opacity-55"
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 shrink-0 accent-[var(--primary)]"
+                          checked={m.configured || isChecked}
+                          disabled={m.configured || busy}
+                          onChange={() => toggle(m.id)}
+                          aria-label={m.id}
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-mono text-sm text-foreground/90">
+                            {m.id}
+                          </span>
+                          <span className="mt-0.5 block text-[11px] text-muted-foreground">
+                            {m.context
+                              ? `${m.context.toLocaleString()} ctx`
+                              : fill(t("contextFallback"), {
+                                  n: FALLBACK_CONTEXT.toLocaleString(),
+                                })}
+                            {m.displayName && m.displayName !== m.id ? ` · ${m.displayName}` : ""}
+                          </span>
+                        </span>
+                        <span className="flex shrink-0 flex-wrap items-center gap-1">
+                          {(m.capabilities || []).slice(0, 4).map((c) => (
+                            <Badge key={c} variant="secondary" className="px-1.5 py-0 text-[10px]">
+                              {fmtCapBadge(t, c)}
+                            </Badge>
+                          ))}
+                          {m.supportEfforts?.length ? (
+                            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                              {m.supportEfforts.join("/")}
+                            </Badge>
+                          ) : null}
+                          {m.configured ? (
+                            <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+                              {t("alreadyConfigured")}
+                            </Badge>
+                          ) : null}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </>
+        )}
+
+        {err ? (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-red-200">
+            {err}
+          </div>
+        ) : null}
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose} disabled={busy}>
+            {t("cancel")}
+          </Button>
+          <Button onClick={submit} disabled={busy || selected.size === 0} aria-busy={busy}>
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : null}
+            {busy ? t("saving") : fill(t("addSelected"), { n: selected.size })}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
 
@@ -697,6 +1047,8 @@ export default function ModelsPage({ home, t }) {
   const [tab, setTab] = useState("providers");
   const [providerDlg, setProviderDlg] = useState(null); // { mode:'add'|'edit', row? }
   const [modelDlg, setModelDlg] = useState(null); // { providerId, row? }
+  const [fetchDlg, setFetchDlg] = useState(null); // provider row for the fetch-models dialog
+  const [providerQuery, setProviderQuery] = useState(""); // filter over provider model rows
   const [deleteTarget, setDeleteTarget] = useState(null); // { kind, id | alias }
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [savedNote, setSavedNote] = useState(false);
@@ -782,6 +1134,12 @@ export default function ModelsPage({ home, t }) {
     setModelDlg(null);
   }
 
+  async function handleModelsImported() {
+    await load();
+    noteSaved();
+    setFetchDlg(null);
+  }
+
   async function doDelete() {
     setDeleteBusy(true);
     try {
@@ -805,6 +1163,14 @@ export default function ModelsPage({ home, t }) {
   const models = config?.models || [];
   const defaultModel = config?.defaultModel || null;
   const secondaryModel = config?.secondaryModel || null;
+
+  // Provider-tab filter: match a model alias by alias / wire id / display name.
+  const pq = providerQuery.trim().toLowerCase();
+  const aliasMatches = (alias) => {
+    if (pq === "") return true;
+    const m = modelByAlias[alias];
+    return `${alias} ${m?.model || ""} ${m?.display_name || ""}`.toLowerCase().includes(pq);
+  };
 
   function openModelDialog(providerId, row) {
     setModelDlg({ providerId, row: row || null });
@@ -862,7 +1228,20 @@ export default function ModelsPage({ home, t }) {
 
       {tab === "providers" && config ? (
         <div className="space-y-3">
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative w-full max-w-sm">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                aria-hidden
+              />
+              <Input
+                value={providerQuery}
+                onChange={(e) => setProviderQuery(e.target.value)}
+                placeholder={t("searchModels")}
+                className="pl-9"
+                aria-label={t("searchModels")}
+              />
+            </div>
             <Button onClick={() => setProviderDlg({ mode: "add" })}>
               <Plus className="h-4 w-4" aria-hidden />
               {t("addProvider")}
@@ -924,6 +1303,15 @@ export default function ModelsPage({ home, t }) {
                         {t("addModel")}
                       </Button>
                       <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setFetchDlg(p)}
+                        title={fill(t("fetchModelsTitle"), { id: p.id })}
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden />
+                        {t("fetchModels")}
+                      </Button>
+                      <Button
                         size="icon"
                         variant="ghost"
                         onClick={() => setProviderDlg({ mode: "edit", row: p })}
@@ -944,9 +1332,11 @@ export default function ModelsPage({ home, t }) {
                   </div>
                   {p.models.length === 0 ? (
                     <p className="py-2 text-xs text-muted-foreground">{t("noModels")}</p>
+                  ) : p.models.filter(aliasMatches).length === 0 ? (
+                    <p className="py-2 text-xs text-muted-foreground">{t("noSearchResults")}</p>
                   ) : (
                     <div className="max-h-96 divide-y divide-border/50 overflow-y-auto rounded-md border border-border/60 bg-secondary/20 thin-scroll">
-                      {p.models.map((alias) => {
+                      {p.models.filter(aliasMatches).map((alias) => {
                         const m = modelByAlias[alias];
                         if (!m) return null;
                         const caps = Array.isArray(m.capabilities) ? m.capabilities : [];
@@ -1044,6 +1434,7 @@ export default function ModelsPage({ home, t }) {
 
       <ProviderDialog
         t={t}
+        home={home}
         open={Boolean(providerDlg)}
         mode={providerDlg?.mode || "add"}
         row={providerDlg?.row || null}
@@ -1061,6 +1452,15 @@ export default function ModelsPage({ home, t }) {
         row={modelDlg?.row || null}
         onClose={() => setModelDlg(null)}
         onSaved={handleModelSaved}
+      />
+
+      <RemoteModelsDialog
+        t={t}
+        home={home}
+        open={Boolean(fetchDlg)}
+        provider={fetchDlg}
+        onClose={() => setFetchDlg(null)}
+        onImported={handleModelsImported}
       />
 
       <Dialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
@@ -1121,6 +1521,7 @@ function useMemoMap(config) {
 // ---------------------------------------------------------------------------
 
 function ModelsTabView({ config, t, onAdd, onEdit }) {
+  const [query, setQuery] = useState("");
   const groups = [];
   const byProvider = {};
   for (const p of config.providers) byProvider[p.id] = [];
@@ -1135,6 +1536,19 @@ function ModelsTabView({ config, t, onAdd, onEdit }) {
     const pid = m.provider || m.provider_id;
     return !pid || !byProvider[pid];
   });
+
+  // Free-text filter over alias / wire id / display name.
+  const q = query.trim().toLowerCase();
+  const matches = (m) =>
+    q === "" || `${m.alias} ${m.model || ""} ${m.display_name || ""}`.toLowerCase().includes(q);
+  const visibleGroups = groups.map((g) => ({
+    provider: g.provider,
+    models: g.models.filter(matches),
+    total: g.models.length,
+  }));
+  const visibleUngrouped = ungrouped.filter(matches);
+  const hasAnyMatch =
+    visibleGroups.some((g) => g.models.length > 0) || visibleUngrouped.length > 0;
 
   return (
     <div className="space-y-4">
@@ -1152,7 +1566,25 @@ function ModelsTabView({ config, t, onAdd, onEdit }) {
           </span>
         ) : null}
       </div>
-      {groups.map(({ provider, models: list }) => (
+      <div className="relative max-w-sm">
+        <Search
+          className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+          aria-hidden
+        />
+        <Input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={t("searchModels")}
+          className="pl-9"
+          aria-label={t("searchModels")}
+        />
+      </div>
+      {q !== "" && !hasAnyMatch ? (
+        <p className="py-6 text-center text-sm text-muted-foreground">
+          {t("noSearchResults")}
+        </p>
+      ) : null}
+      {visibleGroups.map(({ provider, models: list, total }) => (
         <Card key={provider.id}>
           <CardHeader className="pb-2">
             <div className="flex items-center justify-between gap-2">
@@ -1168,7 +1600,9 @@ function ModelsTabView({ config, t, onAdd, onEdit }) {
           </CardHeader>
           <CardContent>
             {list.length === 0 ? (
-              <p className="py-2 text-xs text-muted-foreground">{t("noModels")}</p>
+              <p className="py-2 text-xs text-muted-foreground">
+                {q !== "" && total > 0 ? t("noSearchResults") : t("noModels")}
+              </p>
             ) : (
               <div className="max-h-96 divide-y divide-border/50 overflow-y-auto rounded-md border border-border/60 bg-secondary/20 thin-scroll">
                 {list.map((m) => (
@@ -1197,14 +1631,14 @@ function ModelsTabView({ config, t, onAdd, onEdit }) {
           </CardContent>
         </Card>
       ))}
-      {ungrouped.length > 0 ? (
+      {visibleUngrouped.length > 0 ? (
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm">{t("modelsUngrouped")}</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="max-h-96 divide-y divide-border/50 overflow-y-auto rounded-md border border-border/60 bg-secondary/20 thin-scroll">
-              {ungrouped.map((m) => (
+              {visibleUngrouped.map((m) => (
                 <div key={m.alias} className="px-3 py-2">
                   <span className="font-mono text-sm text-foreground/90">{m.alias}</span>
                 </div>
@@ -1222,7 +1656,21 @@ function ModelsTabView({ config, t, onAdd, onEdit }) {
 // ---------------------------------------------------------------------------
 
 function SecondaryTab({ t, home, config, onSaved, savedNote }) {
-  const aliases = (config.models || []).map((m) => m.alias).sort((a, b) => a.localeCompare(b));
+  // Group aliases by provider so long model lists stay navigable.
+  const providerGroups = useMemo(() => {
+    const byProvider = new Map();
+    for (const m of config.models || []) {
+      const pid = m.provider || m.provider_id || "";
+      if (!byProvider.has(pid)) byProvider.set(pid, []);
+      byProvider.get(pid).push(m.alias);
+    }
+    return [...byProvider.entries()]
+      .map(([provider, list]) => ({
+        provider,
+        aliases: [...list].sort((a, b) => a.localeCompare(b)),
+      }))
+      .sort((a, b) => a.provider.localeCompare(b.provider));
+  }, [config]);
   const current = config.secondaryModel || null;
   const [model, setModel] = useState(current?.model || "");
   const [defaultEffort, setDefaultEffort] = useState(current?.default_effort || "");
@@ -1296,10 +1744,15 @@ function SecondaryTab({ t, home, config, onSaved, savedNote }) {
                 <SelectValue placeholder={t("secondaryNone")} />
               </SelectTrigger>
               <SelectContent>
-                {aliases.map((a) => (
-                  <SelectItem key={a} value={a}>
-                    <span className="font-mono">{a}</span>
-                  </SelectItem>
+                {providerGroups.map((g) => (
+                  <SelectGroup key={g.provider || "__ungrouped__"}>
+                    <SelectLabel>{g.provider || t("modelsUngrouped")}</SelectLabel>
+                    {g.aliases.map((a) => (
+                      <SelectItem key={a} value={a}>
+                        <span className="font-mono">{a}</span>
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
                 ))}
               </SelectContent>
             </Select>

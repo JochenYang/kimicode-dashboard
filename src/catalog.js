@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const http = require("http");
 const https = require("https");
 const os = require("os");
 const path = require("path");
@@ -55,6 +56,14 @@ const PROVIDER_TYPES = [
   "vertexai",
 ];
 
+/** Official endpoints used when a provider has no stored base_url. */
+const DEFAULT_PROVIDER_BASE_URLS = {
+  openai: "https://api.openai.com/v1",
+  openai_responses: "https://api.openai.com/v1",
+  anthropic: "https://api.anthropic.com",
+  kimi: "https://api.moonshot.ai/v1",
+};
+
 let cache = { at: 0, data: null };
 
 function stripEntry(entry, keep) {
@@ -104,25 +113,30 @@ function loadBuiltin() {
   return { source: "builtin", fetchedAt: null, providers: stripCatalog(raw) };
 }
 
-function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.4" } = {}) {
+function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.5", headers } = {}) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { "user-agent": userAgent } }, (res) => {
-      if (res.statusCode !== 200) {
-        res.resume();
-        reject(new Error(`catalog http ${res.statusCode}`));
-        return;
-      }
-      const chunks = [];
-      res.on("data", (c) => chunks.push(c));
-      res.on("end", () => {
-        try {
-          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-        } catch (err) {
-          reject(err);
+    const client = url.startsWith("http://") ? http : https;
+    const req = client.get(
+      url,
+      { headers: { "user-agent": userAgent, ...(headers || {}) } },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`http ${res.statusCode}`));
+          return;
         }
-      });
-    });
-    req.setTimeout(timeoutMs, () => req.destroy(new Error("catalog timeout")));
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error("request timeout")));
     req.on("error", reject);
   });
 }
@@ -422,6 +436,105 @@ function importCatalogProvider(home, { providerId, apiKey, baseUrl, defaultModel
   };
 }
 
+let modelIndexCache = { providers: null, map: null };
+
+/** Model-id → normalized catalog metadata across all providers (for enrichment). */
+function catalogModelIndex() {
+  const data = cache.data || loadBuiltin();
+  const providers = Array.isArray(data.providers) ? data.providers : [];
+  if (modelIndexCache.providers === providers && modelIndexCache.map) {
+    return modelIndexCache.map;
+  }
+  const map = new Map();
+  for (const p of providers) {
+    if (!p || !p.models || typeof p.models !== "object") continue;
+    for (const m of Object.values(p.models)) {
+      const norm = normalizeCatalogModel(m);
+      if (norm && !map.has(norm.id)) map.set(norm.id, norm);
+    }
+  }
+  modelIndexCache = { providers, map };
+  return map;
+}
+
+/**
+ * Fetch a provider's live model list from its own API and enrich each entry
+ * with catalog metadata (context/capabilities/efforts) when the id is known —
+ * so "fetch models" yields entries that are config-ready, not bare ids.
+ * OpenAI-compatible wires use GET {base}/models with a bearer token;
+ * Anthropic uses GET {base}/v1/models with x-api-key.
+ */
+async function fetchProviderRemoteModels(home, rawProviderId, { timeoutMs = 15000, url: overrideUrl } = {}) {
+  const providerId = normalizeProviderKey(rawProviderId);
+  const doc = loadConfig(home);
+  const provider =
+    doc.providers && typeof doc.providers === "object" ? doc.providers[providerId] : undefined;
+  if (!provider || typeof provider !== "object") {
+    throw new ConfigError("not_found", `Provider "${providerId}" is not configured`);
+  }
+  const type = typeof provider.type === "string" && provider.type !== "" ? provider.type : "openai";
+  const baseUrl = normalizeUrl(provider.base_url) || DEFAULT_PROVIDER_BASE_URLS[type];
+  if (!baseUrl) {
+    throw new ConfigError(
+      "invalid_value",
+      `Provider "${providerId}" needs a base_url to list models for type "${type}"`
+    );
+  }
+  const apiKey = typeof provider.api_key === "string" ? provider.api_key.trim() : "";
+  if (apiKey === "") {
+    throw new ConfigError("invalid_value", `Provider "${providerId}" has no api_key to authenticate with`);
+  }
+
+  const root = baseUrl.replace(/\/+$/, "");
+  let endpoint;
+  let headers;
+  if (type === "anthropic") {
+    endpoint = `${root}/v1/models`;
+    headers = { "x-api-key": apiKey, "anthropic-version": "2023-06-01" };
+  } else if (type === "openai" || type === "openai_responses" || type === "kimi") {
+    endpoint = `${root}/models`;
+    headers = { authorization: `Bearer ${apiKey}` };
+  } else {
+    throw new ConfigError("invalid_value", `Provider type "${type}" does not expose a model list`);
+  }
+  if (overrideUrl) endpoint = overrideUrl;
+
+  let payload;
+  try {
+    payload = await httpGetJson(endpoint, { timeoutMs, headers });
+  } catch (err) {
+    throw new ConfigError("upstream_failed", `Model list request failed: ${err.message}`);
+  }
+  const rawList = payload && Array.isArray(payload.data) ? payload.data : [];
+  const index = catalogModelIndex();
+  const configured = new Set(
+    doc.models && typeof doc.models === "object" ? Object.keys(doc.models) : []
+  );
+  const models = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const id = item && typeof item.id === "string" ? item.id.trim() : "";
+    if (id === "" || seen.has(id)) continue;
+    seen.add(id);
+    const meta = index.get(id);
+    models.push({
+      id,
+      alias: `${providerId}/${id}`,
+      configured: configured.has(`${providerId}/${id}`),
+      displayName: meta ? meta.name : undefined,
+      context: meta ? meta.context : undefined,
+      maxInputSize: meta ? meta.maxInputSize : undefined,
+      maxOutputSize: meta ? meta.maxOutputSize : undefined,
+      capabilities: meta ? meta.capabilities : undefined,
+      reasoningKey: meta ? meta.reasoningKey : undefined,
+      supportEfforts: meta ? meta.supportEfforts : undefined,
+      offEffort: meta ? meta.offEffort : undefined,
+    });
+  }
+  models.sort((a, b) => a.id.localeCompare(b.id));
+  return { provider: providerId, type, base_url: baseUrl, count: models.length, models };
+}
+
 function normalizeProviderKey(id) {
   const cleaned = String(id).trim();
   if (!/^[A-Za-z0-9_-]+$/.test(cleaned)) {
@@ -442,4 +555,5 @@ module.exports = {
   catalogProviderModels,
   catalogProviderType,
   importCatalogProvider,
+  fetchProviderRemoteModels,
 };

@@ -376,11 +376,29 @@ function deleteProvider(home, rawId) {
   return getConfigView(home);
 }
 
-/** Create or update a model alias. */
-function saveModel(home, input) {
-  const alias = normalizeAlias(input && input.alias);
+/**
+ * Explicit single-provider secret reveal for the local UI (eye toggle).
+ * Deliberately narrow: one provider, only on explicit request, and never part
+ * of the list view — `getConfigView` keeps masking api_key everywhere.
+ */
+function revealProviderApiKey(home, rawId) {
+  const id = normalizeId(rawId, "Provider id");
   const doc = loadConfig(home);
-  if (!isPlainObject(doc.models)) doc.models = {};
+  if (!isPlainObject(doc.providers) || !isPlainObject(doc.providers[id])) {
+    throw new ConfigError("not_found", `Provider "${id}" does not exist`);
+  }
+  const key = doc.providers[id].api_key;
+  if (typeof key !== "string" || key === "") {
+    throw new ConfigError("not_found", `Provider "${id}" has no stored api_key`);
+  }
+  return { id, api_key: key };
+}
+
+/**
+ * Apply a normalized model patch to `doc.models[alias]` (no IO) — shared by
+ * saveModel and saveModelsBulk.
+ */
+function applyModelPatch(doc, alias, input) {
   const patch = normalizeModelEntry({
     model: input.model,
     name: input.name,
@@ -443,8 +461,44 @@ function saveModel(home, input) {
     );
   }
   doc.models[alias] = entry;
+  return entry;
+}
+
+/** Create or update a model alias. */
+function saveModel(home, input) {
+  const alias = normalizeAlias(input && input.alias);
+  const doc = loadConfig(home);
+  if (!isPlainObject(doc.models)) doc.models = {};
+  applyModelPatch(doc, alias, input);
   saveConfig(home, doc);
   return getConfigView(home);
+}
+
+/**
+ * Create/update several aliases under one provider in a single atomic write
+ * (used by the "fetch models from provider" dialog). Each item takes the same
+ * shape as saveModel's input; `alias` may be omitted, defaulting to the
+ * conventional `<providerId>/<model>` name.
+ */
+function saveModelsBulk(home, providerId, models) {
+  const pid = normalizeId(providerId, "Provider id");
+  if (!Array.isArray(models) || models.length === 0) {
+    throw new ConfigError("invalid_value", "models must be a non-empty array");
+  }
+  const doc = loadConfig(home);
+  if (!isPlainObject(doc.providers) || !doc.providers[pid]) {
+    throw new ConfigError("not_found", `Provider "${pid}" does not exist`);
+  }
+  if (!isPlainObject(doc.models)) doc.models = {};
+  const aliases = [];
+  for (const item of models) {
+    const fallback = item && item.model ? `${pid}/${String(item.model).trim()}` : "";
+    const alias = normalizeAlias((item && item.alias) || fallback);
+    applyModelPatch(doc, alias, { ...item, alias, providerId: pid });
+    aliases.push(alias);
+  }
+  saveConfig(home, doc);
+  return { saved: aliases.length, aliases, config: getConfigView(home) };
 }
 
 /** Remove a model alias and any pointers to it. */
@@ -542,10 +596,13 @@ module.exports = {
   getConfigView,
   saveProvider,
   deleteProvider,
+  revealProviderApiKey,
   saveModel,
+  saveModelsBulk,
   deleteModel,
   setDefaultModel,
   setSecondaryModel,
   normalizeProviderType,
   normalizeModelEntry,
+  normalizeId,
 };
