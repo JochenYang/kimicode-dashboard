@@ -586,23 +586,47 @@ function ModelDialog({ t, open, providerId, row, onClose, onSaved }) {
     setErr(null);
     // Fields may be pre-filled with numbers (catalog import) — coerce before trim.
     const str = (v) => String(v ?? "").trim();
-    const num = (v) => (str(v) ? Number(str(v)) : undefined);
+    // Optional number: "" means clear (the store and the Tauri command both
+    // treat an empty string as an explicit delete). A non-numeric entry is a
+    // user error and must never be sent as a silent clear.
+    const numOptional = (v) => {
+      const s = str(v);
+      if (s === "") return "";
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n)) {
+        throw new Error(t("invalidNumber"));
+      }
+      return n;
+    };
+    // Required number: empty keeps whatever is stored (kimi-code rejects a
+    // model without max_context_size, so clearing it is not a valid intent).
+    const numRequired = (v) => {
+      const s = str(v);
+      if (s === "") return undefined;
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0 || !Number.isInteger(n)) {
+        throw new Error(t("invalidNumber"));
+      }
+      return n;
+    };
     try {
       const body = {
         alias: str(alias),
         model: str(model),
-        displayName: str(displayName) || undefined,
-        maxContextSize: num(maxContextSize),
-        maxInputSize: num(maxInputSize),
-        maxOutputSize: num(maxOutputSize),
+        // "" / [] / "auto" are the explicit "clear this field" spellings —
+        // omitting a key would leave the stored value in place.
+        displayName: str(displayName),
+        maxContextSize: numRequired(maxContextSize),
+        maxInputSize: numOptional(maxInputSize),
+        maxOutputSize: numOptional(maxOutputSize),
         capabilities: [...caps],
         supportEfforts: str(supportEfforts)
           ? supportEfforts.split(",").map((s) => str(s)).filter(Boolean)
-          : undefined,
-        defaultEffort: str(defaultEffort) || undefined,
-        offEffort: str(offEffort) || undefined,
-        reasoningKey: str(reasoningKey) || undefined,
-        adaptiveThinking: adaptive === "auto" ? undefined : adaptive === "on",
+          : [],
+        defaultEffort: str(defaultEffort),
+        offEffort: str(offEffort),
+        reasoningKey: str(reasoningKey),
+        adaptiveThinking: adaptive === "auto" ? "auto" : adaptive === "on",
       };
       await onSaved(body);
     } catch (e) {

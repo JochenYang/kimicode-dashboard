@@ -156,9 +156,12 @@ function stringList(raw, label) {
   return [...new Set(list)];
 }
 
-function boolOf(raw) {
+function boolOf(raw, label) {
   if (raw === undefined || raw === null || raw === "") return undefined;
-  return raw === true || raw === "true" || raw === "1";
+  if (raw === true || raw === "true" || raw === "1") return true;
+  if (raw === false || raw === "false" || raw === "0") return false;
+  // Reject garbage instead of silently storing false (matches the Tauri side).
+  throw new ConfigError("invalid_value", `${label} must be true, false or "auto"`);
 }
 
 /** Normalize + validate a provider entry for [providers.<id>]. */
@@ -207,9 +210,11 @@ function normalizeModelEntry(raw) {
   if (raw.protocol !== undefined) entry.protocol = String(raw.protocol);
   const ctx = positiveInt(raw.max_context_size, "max_context_size");
   if (ctx !== undefined) entry.max_context_size = ctx;
-  const inSize = positiveInt(raw.max_input_size, "max_input_size");
+  // Optional numbers accept "" as an explicit clear (max_context_size stays
+  // required — clearing it means "keep whatever is stored").
+  const inSize = raw.max_input_size === "" ? "" : positiveInt(raw.max_input_size, "max_input_size");
   if (inSize !== undefined) entry.max_input_size = inSize;
-  const outSize = positiveInt(raw.max_output_size, "max_output_size");
+  const outSize = raw.max_output_size === "" ? "" : positiveInt(raw.max_output_size, "max_output_size");
   if (outSize !== undefined) entry.max_output_size = outSize;
   const caps = stringList(raw.capabilities, "capabilities");
   if (caps !== undefined) entry.capabilities = caps;
@@ -217,9 +222,14 @@ function normalizeModelEntry(raw) {
   if (efforts !== undefined) entry.support_efforts = efforts;
   if (raw.default_effort !== undefined) entry.default_effort = String(raw.default_effort);
   if (raw.off_effort !== undefined) entry.off_effort = String(raw.off_effort);
-  const adaptive = boolOf(raw.adaptive_thinking);
+  // `adaptive_thinking` is tri-state: true / false / "auto" (the last clears
+  // the key, which is how kimi-code spells "not configured").
+  const adaptive =
+    raw.adaptive_thinking === "" || raw.adaptive_thinking === "auto"
+      ? ""
+      : boolOf(raw.adaptive_thinking, "adaptive_thinking");
   if (adaptive !== undefined) entry.adaptive_thinking = adaptive;
-  const beta = boolOf(raw.beta_api);
+  const beta = boolOf(raw.beta_api, "beta_api");
   if (beta !== undefined) entry.beta_api = beta;
   if (isPlainObject(raw.overrides)) entry.overrides = raw.overrides;
   return entry;
@@ -402,6 +412,14 @@ function revealProviderApiKey(home, rawId) {
  * saveModel and saveModelsBulk.
  */
 function applyModelPatch(doc, alias, input) {
+  // `null` is the wire spelling of "clear this optional field"; the store
+  // spells clearing as "" (string) or [] (list), which the merge loop below
+  // turns into a key deletion. Without this, a cleared field keeps its old
+  // value and the UI cannot remove e.g. a display name.
+  const cleared = {};
+  for (const [k, v] of Object.entries(input || {})) cleared[k] = v === null ? "" : v;
+  input = cleared;
+
   const patch = normalizeModelEntry({
     model: input.model,
     name: input.name,
@@ -447,7 +465,9 @@ function applyModelPatch(doc, alias, input) {
 
   for (const [k, v] of Object.entries(patch)) {
     if (v === undefined) continue;
-    if (v === "") delete entry[k];
+    // "" and [] both mean "remove this key" — an empty list must not be
+    // persisted as `capabilities = []` / `support_efforts = []`.
+    if (v === "" || (Array.isArray(v) && v.length === 0)) delete entry[k];
     else entry[k] = v;
   }
   if (input.apiKey !== undefined && String(input.apiKey).trim() === "") {

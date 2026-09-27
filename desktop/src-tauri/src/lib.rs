@@ -1988,21 +1988,108 @@ fn reveal_provider_api_key_impl(
     Ok(serde_json::Value::Object(out))
 }
 
-/// Patch fields for one `[models.<alias>]` entry. Empty strings clear a key
-/// (mirrors the delete-on-empty rule of config-store.js).
+/// Wire value for a clearable optional field: the real value, or the string
+/// spelling of "clear" (`""` for numbers, `""`/`"auto"` for the tri-state
+/// bool). Untagged so Tauri accepts `900` and `""` for the same argument —
+/// a plain `Option<i64>` would reject `""` before the command body runs.
+#[derive(Deserialize, Clone)]
+#[serde(untagged)]
+enum Clearable<T> {
+    Value(T),
+    Clear(String),
+}
+
+/// Resolved patch for one clearable entry field.
+enum FieldAction<T> {
+    /// not sent — keep whatever is stored
+    Keep,
+    /// the wire's clear spelling — remove the key (never persist `""` / `[]`)
+    Clear,
+    Set(T),
+}
+
+/// `""` clears; whitespace-only counts as not sent; any other string is
+/// coerced like JS `Number()` — mirrors config-store.js `positiveInt`.
+fn resolve_optional_int(
+    patch: Option<&Clearable<i64>>,
+    label: &str,
+) -> Result<FieldAction<i64>, String> {
+    let err = || format!("invalid_value: {} must be a positive integer", label);
+    match patch {
+        None => Ok(FieldAction::Keep),
+        Some(Clearable::Value(n)) if *n > 0 => Ok(FieldAction::Set(*n)),
+        Some(Clearable::Value(_)) => Err(err()),
+        Some(Clearable::Clear(s)) => {
+            if s.is_empty() {
+                return Ok(FieldAction::Clear);
+            }
+            if s.trim().is_empty() {
+                return Ok(FieldAction::Keep);
+            }
+            let n: f64 = s.trim().parse().map_err(|_| err())?;
+            if n.is_finite() && n > 0.0 && n.fract() == 0.0 && n <= i64::MAX as f64 {
+                Ok(FieldAction::Set(n as i64))
+            } else {
+                Err(err())
+            }
+        }
+    }
+}
+
+/// `""`/`"auto"` clear; the boolean and its string spellings set — mirrors
+/// config-store.js `boolOf`. Anything else is rejected instead of being
+/// silently coerced to `false`.
+fn resolve_optional_bool(
+    patch: Option<&Clearable<bool>>,
+    label: &str,
+) -> Result<FieldAction<bool>, String> {
+    match patch {
+        None => Ok(FieldAction::Keep),
+        Some(Clearable::Value(b)) => Ok(FieldAction::Set(*b)),
+        Some(Clearable::Clear(s)) => match s.as_str() {
+            "" | "auto" => Ok(FieldAction::Clear),
+            "true" | "1" => Ok(FieldAction::Set(true)),
+            "false" | "0" => Ok(FieldAction::Set(false)),
+            _ => Err(format!(
+                "invalid_value: {} must be true, false or \"auto\"",
+                label
+            )),
+        },
+    }
+}
+
+/// Apply a resolved action to one entry key.
+fn apply_field_action<T: Into<toml::Value>>(
+    entry: &mut toml::Table,
+    key: &str,
+    action: FieldAction<T>,
+) {
+    match action {
+        FieldAction::Keep => {}
+        FieldAction::Clear => {
+            entry.remove(key);
+        }
+        FieldAction::Set(v) => {
+            entry.insert(key.into(), v.into());
+        }
+    }
+}
+
+/// Patch fields for one `[models.<alias>]` entry. Empty strings and empty
+/// lists clear a key (mirrors the delete-on-empty rule of config-store.js).
 #[derive(Default)]
 struct ModelFields {
     model: Option<String>,
     display_name: Option<String>,
     max_context_size: Option<i64>,
-    max_input_size: Option<i64>,
-    max_output_size: Option<i64>,
+    max_input_size: Option<Clearable<i64>>,
+    max_output_size: Option<Clearable<i64>>,
     capabilities: Option<Vec<String>>,
     support_efforts: Option<Vec<String>>,
     default_effort: Option<String>,
     off_effort: Option<String>,
     reasoning_key: Option<String>,
-    adaptive_thinking: Option<bool>,
+    adaptive_thinking: Option<Clearable<bool>>,
 }
 
 /// Validate and merge one model entry into `doc` (no IO). Shared by
@@ -2052,36 +2139,46 @@ fn apply_model_to_doc(
     if let Some(n) = positive_int_i64(fields.max_context_size, "max_context_size", false)? {
         entry.insert("max_context_size".into(), toml::Value::Integer(n));
     }
-    if let Some(n) = positive_int_i64(fields.max_input_size, "max_input_size", false)? {
-        entry.insert("max_input_size".into(), toml::Value::Integer(n));
+    let in_size = resolve_optional_int(fields.max_input_size.as_ref(), "max_input_size")?;
+    apply_field_action(&mut entry, "max_input_size", in_size);
+    let out_size = resolve_optional_int(fields.max_output_size.as_ref(), "max_output_size")?;
+    apply_field_action(&mut entry, "max_output_size", out_size);
+    match &fields.capabilities {
+        None => {}
+        // An empty list is the wire's clear spelling, not `capabilities = []`.
+        Some(caps) if caps.is_empty() => {
+            entry.remove("capabilities");
+        }
+        Some(caps) => {
+            entry.insert(
+                "capabilities".into(),
+                toml::Value::Array(
+                    caps.iter()
+                        .map(|c| toml::Value::String(c.clone()))
+                        .collect(),
+                ),
+            );
+        }
     }
-    if let Some(n) = positive_int_i64(fields.max_output_size, "max_output_size", false)? {
-        entry.insert("max_output_size".into(), toml::Value::Integer(n));
+    match &fields.support_efforts {
+        None => {}
+        Some(efforts) if efforts.is_empty() => {
+            entry.remove("support_efforts");
+        }
+        Some(efforts) => {
+            entry.insert(
+                "support_efforts".into(),
+                toml::Value::Array(
+                    efforts
+                        .iter()
+                        .map(|e| toml::Value::String(e.clone()))
+                        .collect(),
+                ),
+            );
+        }
     }
-    if let Some(caps) = &fields.capabilities {
-        entry.insert(
-            "capabilities".into(),
-            toml::Value::Array(
-                caps.iter()
-                    .map(|c| toml::Value::String(c.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    if let Some(efforts) = &fields.support_efforts {
-        entry.insert(
-            "support_efforts".into(),
-            toml::Value::Array(
-                efforts
-                    .iter()
-                    .map(|e| toml::Value::String(e.clone()))
-                    .collect(),
-            ),
-        );
-    }
-    if let Some(ad) = fields.adaptive_thinking {
-        entry.insert("adaptive_thinking".into(), toml::Value::Boolean(ad));
-    }
+    let adaptive = resolve_optional_bool(fields.adaptive_thinking.as_ref(), "adaptive_thinking")?;
+    apply_field_action(&mut entry, "adaptive_thinking", adaptive);
 
     let has_wire = entry
         .get("model")
@@ -2128,14 +2225,14 @@ fn save_model_impl(
     model: Option<&str>,
     display_name: Option<&str>,
     max_context_size: Option<i64>,
-    max_input_size: Option<i64>,
-    max_output_size: Option<i64>,
+    max_input_size: Option<&Clearable<i64>>,
+    max_output_size: Option<&Clearable<i64>>,
     capabilities: Option<&[String]>,
     support_efforts: Option<&[String]>,
     default_effort: Option<&str>,
     off_effort: Option<&str>,
     reasoning_key: Option<&str>,
-    adaptive_thinking: Option<bool>,
+    adaptive_thinking: Option<&Clearable<bool>>,
 ) -> Result<serde_json::Value, String> {
     // Kept ahead of the config read so a bad alias is reported even when
     // config.toml itself is unreadable (config-store.js orders it the same).
@@ -2144,14 +2241,14 @@ fn save_model_impl(
         model: model.map(str::to_string),
         display_name: display_name.map(str::to_string),
         max_context_size,
-        max_input_size,
-        max_output_size,
+        max_input_size: max_input_size.cloned(),
+        max_output_size: max_output_size.cloned(),
         capabilities: capabilities.map(|c| c.to_vec()),
         support_efforts: support_efforts.map(|e| e.to_vec()),
         default_effort: default_effort.map(str::to_string),
         off_effort: off_effort.map(str::to_string),
         reasoning_key: reasoning_key.map(str::to_string),
-        adaptive_thinking,
+        adaptive_thinking: adaptive_thinking.cloned(),
     };
     let mut doc = read_config(home)?;
     apply_model_to_doc(&mut doc, provider_id, &alias, &fields)?;
@@ -2171,9 +2268,9 @@ struct BulkModelItem {
     #[serde(default)]
     max_context_size: Option<i64>,
     #[serde(default)]
-    max_input_size: Option<i64>,
+    max_input_size: Option<Clearable<i64>>,
     #[serde(default)]
-    max_output_size: Option<i64>,
+    max_output_size: Option<Clearable<i64>>,
     #[serde(default)]
     capabilities: Option<Vec<String>>,
     #[serde(default)]
@@ -2184,6 +2281,8 @@ struct BulkModelItem {
     off_effort: Option<String>,
     #[serde(default)]
     reasoning_key: Option<String>,
+    #[serde(default)]
+    adaptive_thinking: Option<Clearable<bool>>,
 }
 
 /// Create/update several aliases under one provider in a single atomic write
@@ -2224,14 +2323,14 @@ fn save_models_bulk_impl(
             model: Some(item.model.clone()),
             display_name: item.display_name.clone(),
             max_context_size: item.max_context_size,
-            max_input_size: item.max_input_size,
-            max_output_size: item.max_output_size,
+            max_input_size: item.max_input_size.clone(),
+            max_output_size: item.max_output_size.clone(),
             capabilities: item.capabilities.clone(),
             support_efforts: item.support_efforts.clone(),
             default_effort: item.default_effort.clone(),
             off_effort: item.off_effort.clone(),
             reasoning_key: item.reasoning_key.clone(),
-            adaptive_thinking: None,
+            adaptive_thinking: item.adaptive_thinking.clone(),
         };
         apply_model_to_doc(&mut doc, Some(&pid), &alias, &fields)?;
         aliases.push(alias);
@@ -3481,14 +3580,14 @@ fn save_model(
     model: Option<String>,
     display_name: Option<String>,
     max_context_size: Option<i64>,
-    max_input_size: Option<i64>,
-    max_output_size: Option<i64>,
+    max_input_size: Option<Clearable<i64>>,
+    max_output_size: Option<Clearable<i64>>,
     capabilities: Option<Vec<String>>,
     support_efforts: Option<Vec<String>>,
     default_effort: Option<String>,
     off_effort: Option<String>,
     reasoning_key: Option<String>,
-    adaptive_thinking: Option<bool>,
+    adaptive_thinking: Option<Clearable<bool>>,
 ) -> Result<serde_json::Value, String> {
     let home = resolve_kimi_home(home_override);
     save_model_impl(
@@ -3498,14 +3597,14 @@ fn save_model(
         model.as_deref(),
         display_name.as_deref(),
         max_context_size,
-        max_input_size,
-        max_output_size,
+        max_input_size.as_ref(),
+        max_output_size.as_ref(),
         capabilities.as_deref(),
         support_efforts.as_deref(),
         default_effort.as_deref(),
         off_effort.as_deref(),
         reasoning_key.as_deref(),
-        adaptive_thinking,
+        adaptive_thinking.as_ref(),
     )
 }
 
@@ -3820,7 +3919,7 @@ mod tests {
             Some("medium"),
             None,
             None,
-            Some(true),
+            Some(&Clearable::Value(true)),
         )
         .unwrap();
         set_default_model_impl(&home, "anthropic/claude").unwrap();
@@ -4099,7 +4198,7 @@ mod tests {
                 model: "gpt-4o-mini".into(),
                 alias: Some("my-prov/mini".into()),
                 max_context_size: Some(64_000),
-                max_output_size: Some(16_384),
+                max_output_size: Some(Clearable::Value(16_384)),
                 support_efforts: Some(vec!["low".into(), "high".into()]),
                 ..Default::default()
             },
@@ -4722,6 +4821,179 @@ mod tests {
                 "invalid_id: Provider id must not contain slashes or control characters"
             );
         }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clearing_optional_model_fields_removes_keys() {
+        let home = mk_config_home("clear");
+        save_provider_impl(&home, "kimi", Some("kimi"), Some("sk-x"), None, None).unwrap();
+
+        // start with every optional field filled in
+        save_model_impl(
+            &home,
+            Some("kimi"),
+            "kimi/m-clear",
+            Some("m-clear"),
+            Some("Nice Name"),
+            Some(1_000),
+            Some(&Clearable::Value(900)),
+            Some(&Clearable::Value(100)),
+            Some(&["thinking".to_string(), "tool_use".to_string()]),
+            Some(&["low".to_string(), "high".to_string()]),
+            Some("high"),
+            Some("none"),
+            Some("reasoning_content"),
+            Some(&Clearable::Value(true)),
+        )
+        .unwrap();
+        {
+            let doc = read_config(&home).unwrap();
+            let entry = doc["models"]["kimi/m-clear"].as_table().unwrap();
+            assert_eq!(entry["display_name"].as_str(), Some("Nice Name"));
+            assert_eq!(entry["adaptive_thinking"].as_bool(), Some(true));
+            assert_eq!(entry["max_input_size"].as_integer(), Some(900));
+        }
+
+        // the UI's clear spellings: "" for strings, [] for lists, "auto" for
+        // the tri-state bool, "" for the optional numbers
+        save_model_impl(
+            &home,
+            Some("kimi"),
+            "kimi/m-clear",
+            Some("m-clear"),
+            Some(""),
+            Some(1_000),
+            Some(&Clearable::Clear(String::new())),
+            Some(&Clearable::Clear(String::new())),
+            Some(&[]),
+            Some(&[]),
+            Some(""),
+            Some(""),
+            Some(""),
+            Some(&Clearable::Clear("auto".to_string())),
+        )
+        .unwrap();
+
+        let doc = read_config(&home).unwrap();
+        let entry = doc["models"]["kimi/m-clear"].as_table().unwrap();
+        for key in [
+            "display_name",
+            "reasoning_key",
+            "support_efforts",
+            "default_effort",
+            "off_effort",
+            "capabilities",
+            "adaptive_thinking",
+            "max_input_size",
+            "max_output_size",
+        ] {
+            assert!(entry.get(key).is_none(), "{} must be removed: {:?}", key, entry);
+        }
+        assert_eq!(
+            entry["max_context_size"].as_integer(),
+            Some(1_000),
+            "required field untouched"
+        );
+        assert_eq!(entry["model"].as_str(), Some("m-clear"));
+        assert_eq!(entry["provider"].as_str(), Some("kimi"));
+
+        let text = fs::read_to_string(config_file(&home)).unwrap();
+        assert!(!text.contains("capabilities = []"), "empty list must not persist: {}", text);
+        assert!(!text.contains("support_efforts = []"), "empty list must not persist: {}", text);
+        assert!(!text.contains("display_name"), "cleared string must not persist: {}", text);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn clearable_fields_reject_invalid_wire_values() {
+        let home = mk_config_home("clearbad");
+        save_provider_impl(&home, "kimi", Some("kimi"), None, None, None).unwrap();
+
+        // a non-numeric string is not a clear spelling
+        let err = save_model_impl(
+            &home,
+            Some("kimi"),
+            "kimi/m",
+            Some("m"),
+            None,
+            Some(1_000),
+            Some(&Clearable::Clear("nan".to_string())),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "invalid_value: max_input_size must be a positive integer");
+
+        // an explicit non-positive number fails the same way
+        let err = save_model_impl(
+            &home,
+            Some("kimi"),
+            "kimi/m",
+            Some("m"),
+            None,
+            Some(1_000),
+            Some(&Clearable::Value(0)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "invalid_value: max_input_size must be a positive integer");
+
+        let err = save_model_impl(
+            &home,
+            Some("kimi"),
+            "kimi/m",
+            Some("m"),
+            None,
+            Some(1_000),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&Clearable::Clear("maybe".to_string())),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "invalid_value: adaptive_thinking must be true, false or \"auto\""
+        );
+
+        // numeric and boolean string spellings coerce like the Node store
+        save_model_impl(
+            &home,
+            Some("kimi"),
+            "kimi/m",
+            Some("m"),
+            None,
+            Some(1_000),
+            Some(&Clearable::Clear("900".to_string())),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&Clearable::Clear("1".to_string())),
+        )
+        .unwrap();
+        let doc = read_config(&home).unwrap();
+        let entry = doc["models"]["kimi/m"].as_table().unwrap();
+        assert_eq!(entry["max_input_size"].as_integer(), Some(900));
+        assert_eq!(entry["adaptive_thinking"].as_bool(), Some(true));
         let _ = fs::remove_dir_all(&home);
     }
 }

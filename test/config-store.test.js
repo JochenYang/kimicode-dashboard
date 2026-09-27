@@ -274,4 +274,93 @@ describe("config-store", () => {
     );
     assert.throws(() => saveModelsBulk(tmp, "kimi", []), (e) => e.code === "invalid_value");
   });
+
+  it("clearing optional model fields removes the keys instead of keeping them", () => {
+    writeToml(BASE_TOML);
+    saveModel(tmp, {
+      alias: "kimi/m-clear",
+      model: "m-clear",
+      providerId: "kimi",
+      maxContextSize: 1000,
+      displayName: "Nice Name",
+      reasoningKey: "reasoning_content",
+      supportEfforts: ["low", "high"],
+      defaultEffort: "high",
+      offEffort: "none",
+      capabilities: ["thinking", "tool_use"],
+      adaptiveThinking: true,
+      maxInputSize: 900,
+      maxOutputSize: 100,
+    });
+    assert.equal(loadConfig(tmp).models["kimi/m-clear"].display_name, "Nice Name");
+
+    // The UI's clear spellings: "" for strings, [] for lists, "auto" for the
+    // tri-state bool, null for optional numbers.
+    saveModel(tmp, {
+      alias: "kimi/m-clear",
+      model: "m-clear",
+      providerId: "kimi",
+      maxContextSize: 1000,
+      displayName: "",
+      reasoningKey: "",
+      supportEfforts: [],
+      defaultEffort: "",
+      offEffort: "",
+      capabilities: [],
+      adaptiveThinking: "auto",
+      maxInputSize: null,
+      maxOutputSize: null,
+    });
+    const m = loadConfig(tmp).models["kimi/m-clear"];
+    for (const key of [
+      "display_name",
+      "reasoning_key",
+      "support_efforts",
+      "default_effort",
+      "off_effort",
+      "capabilities",
+      "adaptive_thinking",
+      "max_input_size",
+      "max_output_size",
+    ]) {
+      assert.equal(m[key], undefined, `${key} must be removed`);
+    }
+    assert.equal(m.max_context_size, 1000, "required field untouched");
+    assert.equal(m.provider, "kimi");
+    const text = fs.readFileSync(path.join(tmp, "config.toml"), "utf8");
+    assert.ok(!text.includes("capabilities = []"), "no empty list persisted");
+    assert.ok(!text.includes("support_efforts = []"), "no empty effort list persisted");
+  });
+
+  it("rejects garbage boolean wire values instead of storing false", () => {
+    writeToml(BASE_TOML);
+    assert.throws(
+      () =>
+        saveModel(tmp, {
+          alias: "kimi/m-bool",
+          model: "m-bool",
+          providerId: "kimi",
+          maxContextSize: 1000,
+          adaptiveThinking: "banana",
+        }),
+      (e) => e.code === "invalid_value"
+    );
+    // Recognised spellings still work (and "auto"/"" clear the key).
+    saveModel(tmp, {
+      alias: "kimi/m-bool",
+      model: "m-bool",
+      providerId: "kimi",
+      maxContextSize: 1000,
+      adaptiveThinking: "1",
+    });
+    assert.equal(loadConfig(tmp).models["kimi/m-bool"].adaptive_thinking, true);
+    saveModel(tmp, {
+      alias: "kimi/m-bool",
+      model: "m-bool",
+      providerId: "kimi",
+      maxContextSize: 1000,
+      adaptiveThinking: "auto",
+    });
+    assert.equal(loadConfig(tmp).models["kimi/m-bool"].adaptive_thinking, undefined);
+  });
 });
