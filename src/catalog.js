@@ -113,7 +113,7 @@ function loadBuiltin() {
   return { source: "builtin", fetchedAt: null, providers: stripCatalog(raw) };
 }
 
-function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.6", headers } = {}) {
+function httpGetJson(url, { timeoutMs = 15000, userAgent = "kimicode-dashboard/1.6.7", headers } = {}) {
   return new Promise((resolve, reject) => {
     const client = url.startsWith("http://") ? http : https;
     const req = client.get(
