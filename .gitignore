@@ -5,8 +5,6 @@ node_modules/
 .vscode/
 dist/
 coverage/
-.devflow/
-.kimi-code/local.toml
 
 # Tauri / Rust
 **/target/
